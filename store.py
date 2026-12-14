@@ -97,7 +97,7 @@ class Store:
     def status(self):
         return ['RAM TRACK: %d/%d'%(self.count,self.capacity),'FLASH: %d'%self.saved_records,
                 'UNSAVED: %d'%self.unsaved_count,'LOST: %d'%self.unsaved_evicted,
-                'HTTP: /track.csv']
+                'HTTP: /nav_track.csv']
 
     def open_archive(self):
         if not self.archive: return None
@@ -120,6 +120,30 @@ class Store:
             if len(chunk)==12:
                 yield b''.join(chunk); chunk=[]
         if chunk: yield b''.join(chunk)
+
+    def recent(self, limit=6):
+        """Newest completed records, RAM first then bounded archive tail."""
+        limit=max(0,min(6,limit))
+        if not limit: return []
+        rows=[]
+        for seq in range(self.sequence-1,max(self.unsaved_start,self.sequence-limit)-1,-1):
+            record=struct.unpack_from(FMT,self.buf,(seq%self.capacity)*SIZE)
+            rows.append(csv_row(record).decode().strip())
+        if len(rows)<limit:
+            f=self.open_archive()
+            if f:
+                with f:
+                    f.seek(0,2)
+                    end=f.tell()
+                    start=max(len(HEADER),end-1024)
+                    f.seek(start)
+                    if start>len(HEADER): f.readline()
+                    tail=f.read(1024).split(b'\n')
+                    # Only newline-terminated archive records are complete.
+                    for row in reversed(tail[:-1]):
+                        if len(rows)>=limit: break
+                        if row: rows.append(row.decode().strip())
+        return rows
 
     def csv(self):
         # Freeze sequence bounds at request. All archive access and ring writes

@@ -1,4 +1,4 @@
-"""FRD Heltec V3 / V4.3 console v0.30.4."""
+"""FRD Heltec V3 / V4.3 console v0.31.0."""
 from machine import Pin, I2C, UART, ADC
 import time
 import sys
@@ -16,7 +16,8 @@ import loraframe
 from webconfig import load as load_web_config
 from timebase import smoothing_factor, iso_ns
 from ramlog import Log
-from sysstat import lines as system_lines
+from sysstat import VERSION, uptime_text
+from pages import TITLES, PAGE_ORDER
 from webui import WebUI
 from position import Position
 import statusapi
@@ -29,6 +30,7 @@ from ui import UI
 from mobile import Departure
 from scheduler import OFFSET
 from timebase import NS
+from clocksvc import ntp_quality
 import machine
 import _thread
 from workers import Worker, Mailbox, gnss_loop, ntp_loop, ntp_socket
@@ -66,9 +68,6 @@ def wrap(lines, width=16):
     return result
 
 
-TITLES = ('TIME','SYS STAT','LORA','LORA STAT','POSITION','ECEF','NAV STAT','NAV SKY','SUN','SYS STAT 3','SYS STAT 2','TIME STAT','SYS LOG','MOON','ECI')
-PAGE_ORDER = (1,12,2,11,10,13,3,4,5,6,15,7,8,9,14)
-
 def sky_fields(row):
     system, prn, elev, az, snr = row
     ident = '%s%02d' % ('U' if system == 'G' else system, prn)
@@ -81,6 +80,9 @@ def sky_fields(row):
 class App:
     def __init__(self):
         self.log = Log()
+        # The RTC must never carry a stale date across a warm reset. UTC is
+        # supplied exclusively by the virtual GNSS clock, not the RTC.
+        machine.RTC().datetime((2000,1,1,5,0,0,0,0))
         for target, alias, default in (('WIFI_SSID','WLAN_SSID',''),('WIFI_PASSWORD','WLAN_PSK',''),('IP','IPADDR',''),('GPS_BAUD','GPS_BPS',9600)):
             if hasattr(C,alias): setattr(C,target,getattr(C,alias))
             elif not hasattr(C,target): setattr(C,target,default)
@@ -680,7 +682,7 @@ class App:
                 self.log_event('WiFi:', e)
 
     def json_status(self,path):
-        if path == '/performance.json':
+        if path == '/sys_perf.json':
             # Copy completed calls; the HTTP request itself is still in progress.
             out = {name: dict(row, avg=(row['time']/row['count'] if row['count'] else 0))
                    for name, row in self.performance.items()}
@@ -689,7 +691,7 @@ class App:
             if self.ntp_worker: out.update(self.ntp_worker.snapshot())
             elif self.ntp_previous: out.update(self.ntp_previous)
             return out
-        if path in ('/time.json','/gnss.json','/position.json','/skyview.json'):
+        if path in ('/time.json','/time_stat.json','/gnss.json','/nav.json','/nav_stat.json','/nav_sky.json'):
             with self.gps.lock:
                 return statusapi.snapshot(self,C,path)
         return statusapi.snapshot(self,C,path)
@@ -804,10 +806,22 @@ class App:
         self.power_policy()
 
     def system2_lines(self):
-        lines=system_lines(self.gps.uptime(),(getattr(self,'board',None) or Board(C)).name)
-        t=getattr(self,'temperature',None)
-        return lines[:3]+['MCU TEMP: '+('--' if t is None else '%.1fC'%t),
-              'PWR: '+getattr(self,'voltage_profile','UNKNOWN')+' / '+(getattr(self,'wifi_pm',None) or '--')]+lines[3:]
+        info=statusapi.system_static(self,C)
+        return ['HW: '+info['hardware'], 'CPU: '+info['cpu'],
+                'OS: '+info['os'], 'SW: '+info['software'],
+                'SSID: '+info['ssid']]
+
+    def system1_lines(self):
+        info=statusapi.system(self,C)
+        mem=info['memory']; total=mem['available']
+        pct='--' if not total else '%d%%'%(100*mem['used']//total)
+        freq=info['frequency']; temp=info['temperature']
+        return ['BAT: '+self.battery_status(),
+                'UP: '+uptime_text(self.gps.uptime()),
+                'CPU: '+('--' if freq is None else '%dMHz'%freq),
+                'IP: '+(info['net']['ip'] or '--'),
+                'MCU TEMP: '+('--' if temp is None else '%.1fC'%temp),
+                'MEM: '+pct]
 
     def battery_text(self):
         if self.battery is None:
@@ -947,6 +961,11 @@ class App:
     def nav_lines(self):
         return self.position_text().split(' ') if self.position_text()!='No position' else ['No position']
 
+    def nav_velocity(self):
+        r=self.position_record()
+        speed=r.get('speed_kmh') if r and self.live_position() else None
+        return 'V: '+('--' if speed is None else '%.1f km/h'%speed)
+
     def radio_lines(self):
         if getattr(self,'rf',None):
             tx, rx, sf, bw, cr = self.rf
@@ -989,11 +1008,20 @@ class App:
     def time_lines(self):
         with self.gps.lock:
             g=self.gps; c=g.clock
-            now=g.pps.poll()
-            age='--' if c.last_sample_us is None else age_text((now-c.last_sample_us)//1000)
-            residual='--' if c.phase_residual_us is None else '%+d us'%c.phase_residual_us
-            return ['SRC: '+g.clock_status(),'AGE: '+age+' SM:'+str(c.smoothing),
-                    'PHASE: '+residual,'RATE: %.3f ppm'%(c.frequency_ppb/1000),g.pps.info()[0], 'GAP MAX: %d us'%self.critical_max_us]
+            tick=g.pps.poll()
+            age='--' if c.last_sample_us is None else age_text((tick-c.last_sample_us)//1000)
+            def us(v): return '--' if v is None else '%d'%v
+            extra=g.gga_latency_ns if g.gga_latency_ns is not None else g.calibration_ns
+            pps=c.pps_jitter.us
+            serial=c.nmea_jitter.us
+            latency=None if g.gga_latency_jitter_ns is None else g.gga_latency_jitter_ns//1000
+            return ['SRC: '+g.clock_status()+' '+age,
+                    'RATE: %.3f ppm'%(c.frequency_ppb/1000),
+                    'WIRE: '+us(g.wire_delay_us)+' us',
+                    'EXTRA: '+us(extra//1000)+' us'+(' *' if g.gga_latency_ns is not None else ''),
+                    'PPS JIT: '+us(pps)+' us',
+                    'NMEA JIT: '+us(serial if serial is not None else latency)+' us',
+                    'DISP: %.3f ms'%(ntp_quality(g)[3]/1000000)]
 
     def page_text(self, page):
         g = self.gps
@@ -1001,24 +1029,29 @@ class App:
             log = getattr(self, 'log', None)
             return '\n'.join(log.lines()) if log and log.count else 'No log entries'
         if page == 12:
-            return '\n'.join(self.time_lines()+[g.pps.info()[1], 'VIRTUAL UTC: '+(iso_ns(g.now_ns()) or '--')])
+            with g.lock:
+                return '\n'.join(self.time_lines()+list(g.pps.info())+
+                    ['PPS latency samples: %d; rejected: %d'%(g.gga_latency_samples,g.gga_latency_rejected),
+                     'NMEA latency jitter: '+('--' if g.gga_latency_jitter_ns is None else '%d us'%(g.gga_latency_jitter_ns//1000)),
+                     'Phase residual: '+('--' if g.clock.phase_residual_us is None else '%+d us'%g.clock.phase_residual_us)])
         if page == 11:
             return '\n'.join(self.system2_lines())
         if page == 1:
-            t = g.now()
-            return t[11:]+'\n'+t[:10]+' UTC\nClock: '+g.clock_status()+'\n'+'\n'.join(g.pps.info())
+            with g.lock:
+                t = g.now()
+                source = g.clock_status()
+                return 'Time not available' if source=='WAIT' else t[11:]+'\n'+t[:10]+' UTC\nClock: '+source
         if page == 2:
-            return '\n'.join(['BAT: '+self.battery_status()+' SAT: '+self.sat_count(),
-                'BOARD: '+(getattr(self,'board',None) or Board(C)).name, 'SSID: '+C.WIFI_SSID+'\nIP: '+self.wifi_status, 'SVC: '+self.svc_text()]+list(g.pps.info()))
+            return '\n'.join(self.system1_lines())
         if page == 3:
             return '\n'.join(self.lora_lines()) or 'No LoRa messages'
         if page == 4:
             return '\n'.join(self.radio_lines()+([self.beacon.info()] if hasattr(self,'beacon') else []))
         if page == 5:
-            return self.position_text()+'\nLast fix: '+self.fix_text()+(' (last known)' if not self.live_position() and self.position_record() else '')+('\nManual: '+self.manual_result if getattr(self,'manual_result',None) else '')
+            return self.position_text()+'\n'+self.nav_velocity()+'\nLast fix: '+self.fix_text()+(' (last known)' if not self.live_position() and self.position_record() else '')+('\nManual: '+self.manual_result if getattr(self,'manual_result',None) else '')
         if page in (6,15):
             return '\n'.join(self.frame_lines('ecef' if page==6 else 'eci'))
-        if page == 10: return '\n'.join(self.storage_lines())
+        if page == 10: return '\n'.join(self.track_lines())
         if page in (9,14):
             body='sun' if page==9 else 'moon'
             return '\n'.join(self.astro_lines(body))
@@ -1028,8 +1061,26 @@ class App:
             return 'MODE: %s SATS: %s\nHDOP: %s VDOP: %s\nLast fix: %s' % (self.mode(), self.sat_count(),hd,vd,self.fix_text()) + ('\nVelocity assumes stationary stored position' if not self.live_position() and self.position_record() else '') + ('\n'+self.gps_status() if not self.gnss_enabled else '')
         return '\n'.join(' '.join(sky_fields(row)) for row in g.satellite_rows()) or 'No satellites'
 
-    def storage_lines(self):
-        return self.store.status() if self.store else ['Storage unavailable']
+    def track_lines(self, compact=False):
+        if not self.store: return ['Storage unavailable']
+        try:
+            rows=self.store.recent(6)
+        except (OSError,ValueError):
+            return ['Track unavailable']
+        if not rows: return ['No tracking records']
+        if not compact: return ['time,lat,lng,alt']+rows
+        lines=[]
+        for row in rows:
+            try:
+                t,a,b,h=row.split(',')
+                # 25 tiny-font columns; signed decimal degrees, altitude m.
+                line='%s%+.3f%+.3f %d'%(t[11:13]+t[14:16],float(a),float(b),round(float(h)))
+                if len(line)>25:
+                    line='%s%+.2f%+.2f %d'%(t[11:13]+t[14:16],float(a),float(b),round(float(h)))
+                lines.append(line[:25])
+            except (ValueError,TypeError):
+                lines.append('Invalid track record')
+        return ['UTC lat/lon alt(m)']+lines
 
     def oled_lines(self, page=None):
         if page is None: page = self.page
@@ -1041,9 +1092,7 @@ class App:
         if page == 11:
             return self.system2_lines()
         if page == 2:
-            return ['BAT: '+self.battery_status(), 'SAT: '+self.sat_count(),
-                    'SSID: '+C.WIFI_SSID, 'IP: '+self.wifi_status,
-                    'SVC: '+self.svc_text(), self.gps.pps.info()[0]]
+            return self.system1_lines()
         if page == 3:
             lines = []
             for item in self.lora_lines():
@@ -1057,7 +1106,7 @@ class App:
             return self.radio_lines()
         if page in (6,15):
             return self.frame_lines('ecef' if page==6 else 'eci')
-        if page == 10: return self.storage_lines()
+        if page == 10: return self.track_lines(compact=True)
         if page in (9,14):
             return self.astro_lines('sun' if page==9 else 'moon')
         if page == 7:
@@ -1173,7 +1222,7 @@ class App:
                 lines = (self.gps.now(),self.gps.clock_status())
         elif page == 5:
             status = 'LAST' if not self.live_position() and self.position_record() else ''
-            lines = (self.nav_lines(), status)
+            lines = (self.nav_lines(), status, self.nav_velocity())
         else:
             lines = self.oled_lines(page)
         render = (page,lines)
@@ -1188,18 +1237,19 @@ class App:
             elif page == 1:
                 t,status = lines
                 self.header('TIME',status)
-                if status == 'WAIT': tiny_text(self.oled,'Waiting for GNSS UTC',5,26)
+                if status == 'WAIT': tiny_text(self.oled,'Time not available',5,26)
                 else:
                     seven_segment(self.oled,t[11:],y=15)
                     big_nav_text(self.oled,t[:10],49)
             elif page == 5:
-                lines,status=lines
-                self.header('POSITION',status)
+                lines,status,velocity=lines
+                self.header('NAV',status)
                 if lines==['No position']:
                     tiny_text(self.oled,'No position',0,24)
                 else:
                     for i,line in enumerate(lines[:3]):
-                        big_nav_text(self.oled,line,10+i*18)
+                        big_nav_text(self.oled,line,9+i*16)
+                    tiny_text(self.oled,velocity,1,57)
             else:
                 self.header(TITLES[page-1])
                 for i,line in enumerate(wrap(lines,25)[:7]):

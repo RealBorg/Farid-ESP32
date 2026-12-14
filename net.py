@@ -5,6 +5,7 @@ import select
 import sys
 from time import ticks_ms, ticks_diff
 from clocksvc import daytime, time_packet, ntp_reply, now_ns
+from pages import PAGES, PAGE_ORDER, HTML_ROUTES, JSON_ROUTES, CSV_ROUTES
 
 
 # CPython returns file descriptors, MicroPython returns registered streams.
@@ -187,16 +188,14 @@ class Services:
         uri = first[1].split(b'?',1) if len(first) >= 2 else [b'']
         path = uri[0]
         query = uri[1] if len(uri)>1 else b''
-        json_send = len(first)>=2 and path==b'/send' and first[0]==b'POST' and content_type==b'application/json'
-        if len(first)>=2 and path in (b'/send',b'/config') and self.webui is not None and first[0] in (b'GET',b'POST'):
+        if len(first)>=2 and path in (b'/lora_send',b'/config') and self.webui is not None and first[0] in (b'GET',b'POST'):
             try:
-                status,body=self.webui.handle(first[0],path,body,content_type if json_send else b'application/x-www-form-urlencoded',query)
+                status,body=self.webui.handle(first[0],path,body,content_type,query)
             except (ValueError,OSError):
                 status,body='500 Internal Server Error','Web interface unavailable; check local settings.'
-                if json_send: body='{"ok":false,"result":"ERR: web interface unavailable"}'
         elif len(first) < 2 or first[0] != b'GET':
             status, body = '400 Bad Request', 'Bad request'
-        elif getattr(self,'status_json',None) is not None and path in (b'/time.json',b'/system.json',b'/lora.json',b'/position.json',b'/ecef.json',b'/eci.json',b'/astro.json',b'/skyview.json',b'/log.json',b'/gnss.json',b'/sun.json',b'/moon.json',b'/performance.json'):
+        elif getattr(self,'status_json',None) is not None and path in JSON_ROUTES:
             import json
             try:
                 obj=self.status_json(path.decode())
@@ -207,52 +206,44 @@ class Services:
             c.write(('HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n'%(status,len(payload))).encode())
             c.stream(self.chunks(payload))
             return
-        elif path in (b'/track.csv',b'/data',b'/data/',b'/data/manifest.json') or path.startswith(b'/data/'):
+        elif path in CSV_ROUTES:
             self.data_http(c,path)
             return
-        elif path not in (b'/', b'/1', b'/2', b'/3', b'/4', b'/5', b'/6', b'/7', b'/8', b'/9', b'/10', b'/11', b'/12', b'/13', b'/14', b'/15'):
-            status, body = '404 Not Found', 'Use / or /1 through /15'
+        elif path not in HTML_ROUTES:
+            status, body = '404 Not Found', 'See / for instrument pages'
         else:
             # Chunked framing lets a browser detect an interrupted response.
             c.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n\r\n')
-            c.stream(self.chunked(self.status_html(1 if path==b'/' else int(path[1:]))))
+            c.stream(self.chunked(self.status_html(HTML_ROUTES[path])))
             return
         body = body.encode('utf-8')
-        mime = 'application/json' if json_send else 'text/html; charset=utf-8'
+        mime = 'text/html; charset=utf-8'
         header = ('HTTP/1.1 %s\r\nContent-Type: %s\r\n'
                   'Content-Length: %d\r\nConnection: close\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n\r\n') % (status,mime,len(body))
         c.write(header.encode())
         c.stream(self.chunks(body))
 
     def status_html(self, page=1):
-        titles=('TIME','SYS STAT','LORA','LORA STAT','POSITION','ECEF','NAV STAT','NAV SKY','SUN','SYS STAT 3','SYS STAT 2','TIME STAT','SYS LOG','MOON','ECI')
         yield (b'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
                b'<style>body{background:#111;color:#b9eaff;font-family:monospace;margin:1em}a{color:#b9eaff}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><nav>')
-        for i in (1,12,2,11,10,13,3,4,5,6,15,7,8,9,14):
-            yield ('<a href="/%d">%s</a> | '%(i,titles[i-1])).encode()
-        yield b'<a href="/send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/track.csv">Track CSV</a> | <a href="/gnss.json">GNSS JSON</a></nav>'
-        yield ('<h1>%s</h1><pre>'%titles[page-1]).encode()
+        for i in PAGE_ORDER:
+            title,html,route=PAGES[i-1]
+            yield ('<a href="%s">%s</a> | '%(html,title)).encode()
+        yield b'<a href="/lora_send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/gnss.json">GNSS JSON</a> | <a href="/sys_perf.json">Performance JSON</a></nav>'
+        title,html,route=PAGES[page-1]
+        yield ('<h1>%s</h1><pre>'%title).encode()
         content=self.page_text(page)
         for chunk in self.chunks(escape(content).encode()): yield chunk
         yield b'</pre><a href="">Refresh</a>'
-        route={1:'/time.json',12:'/time.json',2:'/system.json',11:'/system.json',10:'/data/manifest.json',13:'/log.json',3:'/lora.json',4:'/lora.json',5:'/position.json',6:'/ecef.json',15:'/eci.json',7:'/gnss.json',8:'/skyview.json',9:'/sun.json',14:'/moon.json'}.get(page)
-        if route: yield (' | <a href="%s">JSON</a>'%route).encode()
+        yield (' | <a href="%s">%s</a>'%(route,'CSV' if page==10 else 'JSON')).encode()
 
     def data_http(self,c,path):
         if self.store is None:
             c.write(b'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-        elif path==b'/track.csv':
-            # Chunked bounded-memory stream, no full-track allocation.
+        else:
+            # Stream archive plus unsaved ring, without a full-track allocation.
             c.write(b'HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n')
             c.stream(self.chunked(self.store.csv()))
-        elif path==b'/data/manifest.json':
-            import json
-            body=json.dumps(self.store.manifest()).encode()
-            c.write(('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n'%len(body)).encode()+body)
-        elif path in (b'/data',b'/data/'):
-            body=b'<a href="/track.csv">Track CSV</a> | <a href="/data/manifest.json">Track metadata</a>'
-            c.write(('HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n'%len(body)).encode()+body)
-        else: c.write(b'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
 
     def chunked(self, source):
         # If the ring is overwritten during export, no terminating chunk is
@@ -300,7 +291,7 @@ class Services:
             content_type=headers.get(b'content-type',b'').split(b';',1)[0].strip().lower()
             if first[0]==b'POST':
                 path=first[1].split(b'?',1)[0]
-                if content_type!=b'application/x-www-form-urlencoded' and not (path==b'/send' and content_type==b'application/json'): raise OSError('invalid POST content type')
+                if content_type!=b'application/x-www-form-urlencoded': raise OSError('invalid POST content type')
             if len(body)<n: return
             if len(body)!=n: raise OSError('unexpected HTTP body')
             self.http(c,body,content_type)

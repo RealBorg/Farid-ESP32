@@ -2,7 +2,7 @@
 import time
 from sync import RLock, guarded
 import struct
-from timebase import Clock, NS, US
+from timebase import Clock, Jitter, NS, US, PPS_FLOOR_US, NMEA_FLOOR_US, NMEA_WARMUP_US, NMEA_UNCALIBRATED_US
 from gnss_data import GNSSData
 from ppsclock import PPSClock
 
@@ -117,6 +117,7 @@ class GNSS:
         self.gga_latency_jitter_ns = None
         self.gga_latency_samples = 0
         self.gga_latency_rejected = 0
+        self._latency_jitter = Jitter()
         self._gga_time = None  # (HHMMSS, fraction, received ticks, wire delay ns, fixed, PPS edge)
         self._dated_time = None  # (epoch, HHMMSS, received ticks, RMC status or None)
         self.gga_second = None
@@ -191,9 +192,39 @@ class GNSS:
                     if row[4] is not None: seen.add(row[:2])
         return len(seen)
 
-    def _date_sample(self, epoch, tod, received_us, status=None):
+    def _date_sample(self, epoch, tod, received_us, status=None, fraction=0, wire_bytes=0):
         self._dated_time = (epoch, tod, received_us, status)
         self._apply_gga_time()
+        # A dated RMC/ZDA is sufficient to display UTC at boot, even if the
+        # configured first GGA is missing or arrives later. It is not a
+        # qualified NTP reference: preceding receiver sentences can introduce
+        # unknown latency. Normal first-GGA timing takes over when available.
+        if self.clock.anchor_us is None:
+            wire = wire_bytes*10*US//self.gps_baud
+            self.clock.update(epoch*US+fraction//1000+wire+self.calibration_ns//1000,
+                              received_us,'NMEA',US)
+            self.wire_delay_us = wire
+            self.sample_sod_us = (epoch%86400)*US+fraction//1000
+            self.last_sync_ms = self.uptime()
+
+    def _learn_latency(self, latency_us):
+        # Estimate extra receiver/host latency beyond UART serialization.
+        # The manual correction is only a fallback before the first PPS lock.
+        old = self.gga_latency_ns
+        if old is None:
+            self.gga_latency_ns = latency_us*1000
+        else:
+            error = latency_us-old//1000
+            # A large isolated UART scheduling stall is not a new calibration.
+            if self.gga_latency_samples >= 8 and abs(error) > max(100000,6*(self._latency_jitter.us or 0)):
+                self.gga_latency_rejected += 1
+                self._latency_jitter.observe(error)
+                self.gga_latency_jitter_ns = self._latency_jitter.us*1000
+                return
+            self._latency_jitter.observe(error)
+            self.gga_latency_ns = (7*old+latency_us*1000)//8
+        self.gga_latency_samples += 1
+        self.gga_latency_jitter_ns = None if self._latency_jitter.us is None else self._latency_jitter.us*1000
 
     def _apply_gga_time(self):
         # The late RMC/ZDA supplies date; the GGA receipt supplies phase.
@@ -206,21 +237,30 @@ class GNSS:
         if not 0 <= now-received <= 2000000: return
         label = self.serial_label()
         # The GGA time of day may be available even without a navigation fix.
-        serial = epoch*US + fraction//1000 + delay//1000 + self.calibration_ns//1000
-        self.wire_delay_us = delay//1000
-        self.sample_sod_us = (epoch%86400)*US+fraction//1000
-        # Qualify the same PPS/GGA association as v0.28. The GNSS worker
-        # remains the sole clock writer; no old clock mutex is restored.
+        wire = delay//1000
+        fraction_us = fraction//1000
+        calibrated = self.gga_latency_ns is not None
+        extra = (self.gga_latency_ns if calibrated else self.calibration_ns)//1000
+        serial = epoch*US + fraction_us + wire + extra
+        floor = NMEA_FLOOR_US if self.gga_latency_samples >= 8 else NMEA_WARMUP_US
+        uncertainty = (floor + 3*((self.gga_latency_jitter_ns or 0)//1000)
+                       if calibrated else NMEA_UNCALIBRATED_US)
+        self.wire_delay_us = wire
+        self.sample_sod_us = (epoch%86400)*US+fraction_us
+        # Pair the nominal GGA epoch with its preceding pulse. Check the
+        # physical serial latency independently of PPS_SECOND_SHIFT.
         plausible = (edge is not None and fraction<=10000000 and label!='NMEA'
-                     and abs((serial-received)-(epoch*US-edge))<=250000)
+                     and -250000 <= received-edge-fraction_us-wire <= 250000)
         if plausible and self.pps.pair(epoch, edge) and self.pps.fresh():
             dt = received-edge
-            serial = ((epoch+self.pps.shift)*US + dt
-                      + dt*self.clock.frequency_ppb//1000000000)
+            correction = dt*self.clock.frequency_ppb//1000000000
+            serial = (epoch+self.pps.shift)*US + dt + correction
+            self._learn_latency(self.pps.shift*US+dt+correction-fraction_us-wire)
             label = 'PPS'
+            uncertainty = PPS_FLOOR_US if self.clock.pps_jitter.samples >= 8 else 5000
         elif not plausible:
             self.pps.reset()
-        if self.clock.update(serial, received, label):
+        if self.clock.update(serial, received, label, uncertainty):
             self.last_clock_sample = received
             self.last_sync_ms = self.uptime()
             self.synced = label!='NMEA'
@@ -249,12 +289,12 @@ class GNSS:
             elif kind == 'ZDA' or (kind == 'RMC' and f[2] == 'V'):
                 epoch, fraction = nmea_epoch(f,kind)
                 self.date_source = f[0][1:]
-                self._date_sample(epoch, f[1][:6], receipt, 'V' if kind=='RMC' else None)
+                self._date_sample(epoch, f[1][:6], receipt, 'V' if kind=='RMC' else None, fraction, wire_bytes)
             elif kind == 'RMC' and f[2] == 'A':
                 epoch, fraction = nmea_epoch(f,kind)
                 t=f[1]
                 self.date_source = f[0][1:]
-                self._date_sample(epoch, t[:6], receipt, 'A')
+                self._date_sample(epoch, t[:6], receipt, 'A', fraction, wire_bytes)
                 lat, lon = coord(f[3], f[4], 'NS'), coord(f[5], f[6], 'EW')
                 self.last_rmc_epoch = epoch
                 self.lat, self.lon = lat, lon
@@ -327,7 +367,9 @@ class GNSS:
                 and self.cartesian_ms is not None and abs(self.motion_ms-self.cartesian_ms)<=5000):
             from scheduler import unix_seconds
             a,b,h,geoid=self.cartesian_fix
-            row={'time':unix_seconds(self.last_rmc_epoch),'lat':a,'lng':b,'alt':h}
+            row={'time':unix_seconds(self.last_rmc_epoch),'lat':a,'lng':b,'alt':h,
+                 'speed_kmh':None if self.speed_knots is None else self.speed_knots*1.852,
+                 'course_deg':self.course}
             if geoid is not None: row['geoid']=geoid
             self.fix_observation=row
 

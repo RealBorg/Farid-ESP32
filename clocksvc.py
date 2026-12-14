@@ -1,18 +1,25 @@
 """Stateless IPv4 NTP: GPS-backed fresh samples only, timestamps in microseconds."""
 import time
 import struct
-from timebase import iso_ns, US, NS, at_snapshot, fresh_snapshot
+from timebase import iso_ns, US, NS, PRECISION, at_snapshot, fresh_snapshot
 NTP_DELTA = {1970:2208988800,2000:3155673600}[time.gmtime(0)[0]]
 
 def dispersion_fixed(ns):
     return min(0xffffffff,(max(0,ns)*65536+NS-1)//NS)
+
+def dispersion_ns(state, tick):
+    if not fresh_snapshot(state,tick): return 16*NS
+    # RFC 5905 nominal 15 ppm growth since the reference observation.
+    age_us = max(0,tick-state[3])
+    return state[6]*1000 + (age_us*15+999)//1000
+
 
 def ntp_quality(gps):
     state=gps.clock.state
     tick=gps.pps.poll()
     ok=fresh_snapshot(state,tick)
     label='WAIT' if state[0] is None else 'HOLDOVER' if tick-state[3]>2*US else state[4]
-    return (0 if ok else 3, 1 if ok else 16, -20, 0 if ok else 16*NS,
+    return (0 if ok else 3, 1 if ok else 16, PRECISION, dispersion_ns(state,tick),
             b'PPS\0' if ok and label=='PPS' else b'GPS ' if ok else b'INIT',
             None if state[5] is None else state[5]*1000, label)
 
@@ -34,7 +41,7 @@ def ntp_prefix_snapshot(request, received_us, state, tick):
     version=(request[0]>>3)&7
     if version not in (3,4) or not fresh_snapshot(state,tick): return None
     refid=b'PPS\0' if state[4]=='PPS' else b'GPS '
-    prefix=struct.pack('!BBbbII4s',(version<<3)|4,1,4,-20,0,0,refid)
+    prefix=struct.pack('!BBbbII4s',(version<<3)|4,1,4,PRECISION,0,dispersion_fixed(dispersion_ns(state,tick)),refid)
     return prefix+ntp_stamp_us(state[5])+request[40:48]+ntp_stamp_us(received_us)
 
 def ntp_prefix(request, received_us, gps):
