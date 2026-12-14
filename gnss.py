@@ -355,7 +355,9 @@ class GNSS:
                 and self.cartesian_ms is not None and abs(self.motion_ms-self.cartesian_ms)<=5000):
             from scheduler import unix_seconds
             a,b,h,geoid=self.cartesian_fix
-            row={'time':unix_seconds(self.last_rmc_epoch),'lat':a,'lng':b,'alt':h}
+            row={'time':unix_seconds(self.last_rmc_epoch),'lat':a,'lng':b,'alt':h,
+                 'speed_kmh':None if self.speed_knots is None else self.speed_knots*1.852,
+                 'course_deg':self.course}
             if geoid is not None: row['geoid']=geoid
             self.fix_observation=row
 

@@ -3,7 +3,7 @@ import gc
 import sys
 import machine
 
-VERSION = '0.30.4'
+VERSION = '0.31.0'
 
 
 def uptime_text(ms):

@@ -1,5 +1,5 @@
 """Small server-rendered forms; local validation, no external assets, no secret echo."""
-import os, binascii, json
+import os, binascii
 from webconfig import FIELDS, read, save
 
 
@@ -29,7 +29,7 @@ def parse_form(raw):
     return fields
 
 
-NAV='<nav><a href="/">Status</a> | <a href="/send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/data/">RAM data</a></nav>'
+NAV='<nav><a href="/">Status</a> | <a href="/lora_send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/nav_track">RAM data</a></nav>'
 
 
 def page(title,body):
@@ -57,7 +57,7 @@ class WebUI:
         validation=('<script>for(const e of document.querySelectorAll("input[data-min]")){const check=()=>{const v=Number(e.value);e.setCustomValidity(/^-?[0-9]+$/.test(e.value)&&Number.isInteger(v)&&v>=Number(e.dataset.min)&&v<=Number(e.dataset.max)?"":"Enter an integer from "+e.dataset.min+" to "+e.dataset.max);};e.addEventListener("input",check);check();}</script>')
         enabled=bool(self.app.radio and not self.app.tx_power_error and c.LORA_TX_ENABLED)
         return page('Send LoRa', ('<p>'+escape(notice)+'</p>' if notice else '')+
-                    '<form method="post" action="/send">'+self.hidden()+
+                    '<form method="post" action="/lora_send">'+self.hidden()+
                     '<label>Message (printable ASCII)<input type="text" name="message" required maxlength="%d" pattern="[ -~]+" autocomplete="off"></label>'%c.MAX_MESSAGE+
                     field('netid','NETID',c.LORA_NETID,0,255)+field('addr','ADDR',c.LORA_ADDR,0,65535)+field('pwr','TX power (nominal connector dBm)',c.LORA_PWR,lo,hi)+encrypt+
                     '<button type="submit"'+(' disabled' if not enabled else '')+'>Send</button></form>'+validation+
@@ -82,7 +82,7 @@ class WebUI:
                     '<form method="post" action="/config">'+self.hidden()+''.join(fields)+'<button type="submit">Save configuration</button></form>'+
                     '<p>Trusted LAN only. HTTP is not encrypted. Board profile, pins, RF calibration, ports and paths remain in config.py.</p>')
 
-    def send_fields(self,fields,query,json_send):
+    def send_fields(self,fields,query):
         # URI options and body options are equivalent; reject duplicate values.
         if query:
             q=parse_form(query)
@@ -92,46 +92,39 @@ class WebUI:
         if any(k not in ('token','message','netid','addr','pwr','encrypt') for k in fields):
             raise ValueError('invalid send field')
         if not isinstance(fields.get('message'),str): raise ValueError('invalid message')
-        enc=fields.get('encrypt',False if json_send else '0')
-        if json_send:
-            if type(enc) not in (int,bool) or enc not in (0,1): raise ValueError('invalid encrypt')
-        elif enc not in ('0','1'): raise ValueError('invalid encrypt')
+        enc=fields.get('encrypt','0')
+        if enc not in ('0','1'): raise ValueError('invalid encrypt')
         opts=[]
         lo,hi=self.app.web_power_bounds()
         for k,low,high in (('netid',0,255),('addr',0,65535),('pwr',lo,hi)):
             if k not in fields:
                 opts.append(None); continue
             v=fields[k]
-            if isinstance(v,str) and (not json_send or (query and k in q)):
+            if isinstance(v,str):
                 digits=v[1:] if v.startswith('-') else v
                 if not digits or len(digits)>5 or any(ch not in '0123456789' for ch in digits): raise ValueError(k)
                 v=int(v)
             if type(v) is not int or not low<=v<=high: raise ValueError(k)
             opts.append(v)
-        return self.app.web_send(fields['message'].encode('utf-8'),bool(enc) if json_send else enc=='1',*opts)
+        return self.app.web_send(fields['message'].encode('utf-8'),enc=='1',*opts)
 
     def handle(self,method,path,body,content_type=b'application/x-www-form-urlencoded',query=b''):
         if method==b'GET':
-            return '200 OK',self.send_page() if path==b'/send' else self.config_page()
-        if path==b'/config' and not getattr(self.config,'WEB_CONFIG_ENABLED',True): return '403 Forbidden',page('Configuration','Disabled')
-        json_send = path==b'/send' and content_type==b'application/json'
+            return '200 OK',self.send_page() if path==b'/lora_send' else self.config_page()
+        if path==b'/config' and not getattr(self.config,'WEB_CONFIG_ENABLED',True):
+            return '403 Forbidden',page('Configuration','Disabled')
         try:
-            if json_send:
-                fields=json.loads(body.decode('utf-8'))
-                if not isinstance(fields,dict) or 'token' in fields: raise ValueError('invalid send JSON fields')
-            else:
-                fields=parse_form(body)
-                if (path!=b'/send' or 'token' in fields) and fields.get('token')!=self.token: return '403 Forbidden',page('Forbidden','Invalid form token; reload the page.')
-            if path==b'/send':
-                result=self.send_fields(fields,query,json_send)
-                ok=result=='OK: TX started'
-                status='200 OK' if ok else '409 Conflict'
-                return status,json.dumps({'ok':ok,'result':result}) if json_send else self.send_page(result)
+            if content_type!=b'application/x-www-form-urlencoded':
+                raise ValueError('HTML form required')
+            fields=parse_form(body)
+            if fields.get('token')!=self.token:
+                return '403 Forbidden',page('Forbidden','Invalid form token; reload the page.')
+            if path==b'/lora_send':
+                result=self.send_fields(fields,query)
+                return ('200 OK' if result=='OK: TX started' else '409 Conflict'),self.send_page(result)
             save(self.config,fields,self.path)
             return '200 OK',self.config_page('Saved. Restart the application to apply settings.')
         except (ValueError,KeyError,UnicodeError,OverflowError,TypeError):
-            if json_send: return '400 Bad Request',json.dumps({'ok':False,'result':'ERR: invalid send request'})
             return '400 Bad Request',page('Invalid request','Check message, NETID, ADDR and board power range.')
         except OSError:
-            if json_send: return '500 Internal Server Error',json.dumps({'ok':False,'result':'ERR: radio service unavailable'})
             return '500 Internal Server Error',page('Error','Settings could not be read or saved.')

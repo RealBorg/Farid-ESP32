@@ -4,7 +4,7 @@
 
 FARID combines a stationary network time server and wireless LoRa gateway with a portable navigation, astronomy and communications device. It is designed to remain useful without internet access, cellular service, cloud infrastructure or a dedicated smartphone application.
 
-Firmware documented here: **v0.30.4** · MicroPython · Heltec WiFi LoRa 32
+Firmware documented here: **v0.31.0** · MicroPython · Heltec WiFi LoRa 32
 
 ## Operating modes
 
@@ -105,16 +105,27 @@ Open `http://<device-ip>/` from a browser connected to the same trusted network.
 
 ### HTTP interfaces
 
-| Path | Purpose |
-| --- | --- |
-| `/`, `/1`–`/15` | Instrument information pages |
-| `/send` | LoRa messaging form; also accepts JSON POST |
-| `/config` | Validated configuration editor |
-| `/time.json`, `/gnss.json`, `/skyview.json` | Time and receiver status |
-| `/position.json`, `/ecef.json`, `/eci.json` | Position and coordinate frames |
-| `/astro.json`, `/sun.json`, `/moon.json` | Astronomical data |
-| `/system.json`, `/lora.json`, `/log.json`, `/performance.json` | System diagnostics |
-| `/track.csv`, `/data/manifest.json`, `/data/` | Track export and metadata |
+| HTML path | JSON/CSV path | Purpose |
+| --- | --- | --- |
+| `/`, `/time` | `/time.json` | UTC clock (unavailable until first GNSS reference) |
+| `/time_stat` | `/time_stat.json` | Source, reference age, latency, jitter and NTP quality |
+| `/sys_stat` | `/sys_stat.json` | Battery, uptime, CPU frequency, IP, MCU temperature, memory |
+| `/sys_stat_2` | `/sys_stat_2.json` | Hardware, CPU, OS, firmware version, SSID |
+| `/sys_log` | `/sys_log.json` | Event log |
+| `/lora` | `/lora.json` | Received messages |
+| `/lora_stat` | `/lora_stat.json` | Radio and beacon status |
+| `/nav` | `/nav.json` | Latitude, longitude, altitude and live velocity |
+| `/nav_ecef` | `/nav_ecef.json` | ECEF position and speed |
+| `/nav_eci` | `/nav_eci.json` | ECI position and speed |
+| `/nav_stat` | `/nav_stat.json` | Fix quality and satellite counts |
+| `/nav_sky` | `/nav_sky.json` | Satellite sky view |
+| `/nav_track` | `/nav_track.csv` | Latest six completed track records; full CSV download (`/nav_track.cvs` alias) |
+| `/astro_sun` | `/astro_sun.json` | Solar position and events |
+| `/astro_moon` | `/astro_moon.json` | Lunar position, events and phase |
+| `/lora_send` | — | HTML LoRa messaging form |
+| `/config` | — | HTML configuration form |
+| — | `/gnss.json` | Detailed receiver diagnostics |
+| — | `/sys_perf.json` | Performance counters |
 
 A successful send request indicates that transmission started, not that a remote receiver delivered or acknowledged the message.
 
@@ -144,12 +155,12 @@ The default RF configuration uses 868 MHz (channel 18), SF7, 125 kHz bandwidth, 
 | `workers.py`, `sync.py`, `scheduler.py`, `acquisition.py` | Workers, synchronization and scheduling |
 | `radio.py`, `rfparams.py`, `loraframe.py`, `beacon.py`, `siv.py` | Radio, framing, beacons and encryption |
 | `position.py`, `astronomy.py`, `store.py` | Position, astronomy and track storage |
-| `net.py`, `webui.py`, `webconfig.py`, `statusapi.py` | Network services and HTTP interfaces |
+| `net.py`, `webui.py`, `webconfig.py`, `statusapi.py`, `pages.py` | Network services and HTTP interfaces |
 | `button.py`, `ui.py`, `typography.py`, `ramlog.py`, `sysstat.py` | Local UI, logging and diagnostics |
 
 ## Timing and development notes
 
-FARID uses a GNSS-referenced virtual UTC clock rather than depending on internet time. PPS capture uses scheduled MicroPython GPIO callbacks; microsecond timestamp representation is not a guarantee of microsecond absolute accuracy. Timing, holdover, RF output, power consumption and long-duration reliability require target-hardware measurement.
+FARID resets the RTC to 2000-01-01 on startup and leaves virtual UTC unavailable until a dated NMEA reference arrives. NMEA timing compensates for UART serialization and manual calibration; qualified PPS measurements estimate additional latency, retained for NMEA fallback. The NTP server advertises precision -15 and nonzero root dispersion based on source uncertainty, running PPS/NMEA jitter, residual phase and reference age. Unqualified or stale references are not served as synchronized NTP. FARID uses a GNSS-referenced virtual UTC clock rather than depending on internet time. PPS capture uses scheduled MicroPython GPIO callbacks; microsecond timestamp representation is not a guarantee of microsecond absolute accuracy. Timing, holdover, RF output, power consumption and long-duration reliability require target-hardware measurement.
 
 Threaded I/O is experimental; set `THREADED_IO = False` for the cooperative baseline. The firmware is an ongoing engineering project, not a certified timing or safety-critical navigation instrument.
 
