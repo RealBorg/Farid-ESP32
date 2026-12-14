@@ -81,6 +81,9 @@ def sky_fields(row):
 class App:
     def __init__(self):
         self.log = Log()
+        # The RTC must never carry a stale date across a warm reset. UTC is
+        # supplied exclusively by the virtual GNSS clock, not the RTC.
+        machine.RTC().datetime((2000,1,1,5,0,0,0,0))
         for target, alias, default in (('WIFI_SSID','WLAN_SSID',''),('WIFI_PASSWORD','WLAN_PSK',''),('IP','IPADDR',''),('GPS_BAUD','GPS_BPS',9600)):
             if hasattr(C,alias): setattr(C,target,getattr(C,alias))
             elif not hasattr(C,target): setattr(C,target,default)
@@ -1188,7 +1191,7 @@ class App:
             elif page == 1:
                 t,status = lines
                 self.header('TIME',status)
-                if status == 'WAIT': tiny_text(self.oled,'Waiting for GNSS UTC',5,26)
+                if status == 'WAIT': tiny_text(self.oled,'Time not available',5,26)
                 else:
                     seven_segment(self.oled,t[11:],y=15)
                     big_nav_text(self.oled,t[:10],49)

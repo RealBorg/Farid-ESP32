@@ -14,7 +14,7 @@ NETMASK = ''
 GATEWAY = ''
 DNS = ''
 GPS_BAUD = 9600
-GPS_TIME_CALIBRATION_MS = 0  # signed fixed receiver delay in addition to UART serialization; no automatic calibration
+GPS_TIME_CALIBRATION_MS = 0  # signed receiver delay before PPS calibration; learned latency supersedes it
 LORA_PORT = 23
 # Waveshare USB-to-LoRa-HF compatible settings (raw LoRa, stream mode).
 LORA_SF = 7       # AT+SF: 7..12
