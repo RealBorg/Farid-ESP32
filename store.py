@@ -138,10 +138,11 @@ class Store:
                     start=max(len(HEADER),end-1024)
                     f.seek(start)
                     if start>len(HEADER): f.readline()
-                    tail=f.read().splitlines()
-                    for row in reversed(tail):
+                    tail=f.read(1024).split(b'\n')
+                    # Only newline-terminated archive records are complete.
+                    for row in reversed(tail[:-1]):
                         if len(rows)>=limit: break
-                        rows.append(row.decode().strip())
+                        if row: rows.append(row.decode().strip())
         return rows
 
     def csv(self):

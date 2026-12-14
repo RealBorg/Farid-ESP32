@@ -31,6 +31,7 @@ PRECISION = -15
 PRECISION_US = 31  # ceil(2**-15 seconds in microseconds)
 PPS_FLOOR_US = 1000  # deferred GPIO callback, not hardware edge capture
 NMEA_FLOOR_US = 5000  # calibrated serial arrival still has scheduling error
+NMEA_WARMUP_US = 50000  # only a few PPS latency observations so far
 NMEA_UNCALIBRATED_US = 250000  # unknown receiver scheduling delay
 
 
@@ -51,7 +52,7 @@ class Jitter:
 
 
 def at_snapshot(state, tick):
-    anchor, base, rate = state[:3]
+    anchor, base, rate = state[0], state[1], state[2]
     if anchor is None: return None
     delta = tick-base
     return anchor + delta + trunc_div(delta*rate, 1000000000)

@@ -1037,8 +1037,10 @@ class App:
         if page == 11:
             return '\n'.join(self.system2_lines())
         if page == 1:
-            t = g.now()
-            return 'Time not available' if g.clock_status()=='WAIT' else t[11:]+'\n'+t[:10]+' UTC\nClock: '+g.clock_status()
+            with g.lock:
+                t = g.now()
+                source = g.clock_status()
+                return 'Time not available' if source=='WAIT' else t[11:]+'\n'+t[:10]+' UTC\nClock: '+source
         if page == 2:
             return '\n'.join(self.system1_lines())
         if page == 3:

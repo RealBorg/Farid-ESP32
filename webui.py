@@ -29,7 +29,7 @@ def parse_form(raw):
     return fields
 
 
-NAV='<nav><a href="/">Status</a> | <a href="/lora_send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/nav_track">RAM data</a></nav>'
+NAV='<nav><a href="/">Status</a> | <a href="/lora_send">Send LoRa</a> | <a href="/config">Configuration</a> | <a href="/nav_track">Track history</a></nav>'
 
 
 def page(title,body):

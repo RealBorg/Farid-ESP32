@@ -2,7 +2,7 @@
 import time
 from sync import RLock, guarded
 import struct
-from timebase import Clock, Jitter, NS, US, PPS_FLOOR_US, NMEA_FLOOR_US, NMEA_UNCALIBRATED_US
+from timebase import Clock, Jitter, NS, US, PPS_FLOOR_US, NMEA_FLOOR_US, NMEA_WARMUP_US, NMEA_UNCALIBRATED_US
 from gnss_data import GNSSData
 from ppsclock import PPSClock
 
@@ -192,9 +192,20 @@ class GNSS:
                     if row[4] is not None: seen.add(row[:2])
         return len(seen)
 
-    def _date_sample(self, epoch, tod, received_us, status=None):
+    def _date_sample(self, epoch, tod, received_us, status=None, fraction=0, wire_bytes=0):
         self._dated_time = (epoch, tod, received_us, status)
         self._apply_gga_time()
+        # A dated RMC/ZDA is sufficient to display UTC at boot, even if the
+        # configured first GGA is missing or arrives later. It is not a
+        # qualified NTP reference: preceding receiver sentences can introduce
+        # unknown latency. Normal first-GGA timing takes over when available.
+        if self.clock.anchor_us is None:
+            wire = wire_bytes*10*US//self.gps_baud
+            self.clock.update(epoch*US+fraction//1000+wire+self.calibration_ns//1000,
+                              received_us,'NMEA',US)
+            self.wire_delay_us = wire
+            self.sample_sod_us = (epoch%86400)*US+fraction//1000
+            self.last_sync_ms = self.uptime()
 
     def _learn_latency(self, latency_us):
         # Estimate extra receiver/host latency beyond UART serialization.
@@ -231,7 +242,8 @@ class GNSS:
         calibrated = self.gga_latency_ns is not None
         extra = (self.gga_latency_ns if calibrated else self.calibration_ns)//1000
         serial = epoch*US + fraction_us + wire + extra
-        uncertainty = (NMEA_FLOOR_US + 3*((self.gga_latency_jitter_ns or 0)//1000)
+        floor = NMEA_FLOOR_US if self.gga_latency_samples >= 8 else NMEA_WARMUP_US
+        uncertainty = (floor + 3*((self.gga_latency_jitter_ns or 0)//1000)
                        if calibrated else NMEA_UNCALIBRATED_US)
         self.wire_delay_us = wire
         self.sample_sod_us = (epoch%86400)*US+fraction_us
@@ -277,12 +289,12 @@ class GNSS:
             elif kind == 'ZDA' or (kind == 'RMC' and f[2] == 'V'):
                 epoch, fraction = nmea_epoch(f,kind)
                 self.date_source = f[0][1:]
-                self._date_sample(epoch, f[1][:6], receipt, 'V' if kind=='RMC' else None)
+                self._date_sample(epoch, f[1][:6], receipt, 'V' if kind=='RMC' else None, fraction, wire_bytes)
             elif kind == 'RMC' and f[2] == 'A':
                 epoch, fraction = nmea_epoch(f,kind)
                 t=f[1]
                 self.date_source = f[0][1:]
-                self._date_sample(epoch, t[:6], receipt, 'A')
+                self._date_sample(epoch, t[:6], receipt, 'A', fraction, wire_bytes)
                 lat, lon = coord(f[3], f[4], 'NS'), coord(f[5], f[6], 'EW')
                 self.last_rmc_epoch = epoch
                 self.lat, self.lon = lat, lon

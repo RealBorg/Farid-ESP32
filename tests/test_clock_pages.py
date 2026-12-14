@@ -1,0 +1,182 @@
+"""Host regression tests. Run from repository root:
+python -m unittest discover -s tests -v
+"""
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+# MicroPython tick primitives used at construction or by the mocked PPS.
+if not hasattr(time, 'ticks_us'):
+    time.ticks_us = lambda: 0
+    time.ticks_ms = lambda: 0
+    time.ticks_diff = lambda a, b: a-b
+    time.ticks_add = lambda a, b: a+b
+
+from timebase import Clock, US, Jitter
+from clocksvc import dispersion_fixed, dispersion_ns, ntp_prefix_snapshot, ntp_reply, ntp_quality
+from gnss import GNSS
+from pages import PAGES, PAGE_ORDER, HTML_ROUTES, JSON_ROUTES, CSV_ROUTES
+from store import Store, HEADER, csv_row
+from net import Services
+
+EPOCH = 1700000000
+
+
+class Mono:
+    def __init__(self): self.tick = 0
+    def poll(self): return self.tick
+
+
+class TimingTests(unittest.TestCase):
+    def setUp(self):
+        self.g = GNSS(gps_baud=9600, calibration_ms=3)
+        self.mono = Mono()
+        self.g.pps.poll = self.mono.poll
+        self.g.pps.capture = 'SOFT'
+        self.g.serial_label = lambda: 'NMEA SAT'
+
+    def sample(self, i, edge=True, extra=40000):
+        g = self.g
+        start = (i+1)*US
+        wire = 80000
+        receipt = start+wire+extra
+        self.mono.tick = receipt+50000
+        g.pps.edges = (start, start-US) if edge else (None,None)
+        tod = '%06d'%i
+        g._gga_time = (tod,0,receipt,wire*1000,True,g.pps.sample(receipt))
+        g._dated_time = (EPOCH+i,tod,self.mono.tick,'A')
+        g._apply_gga_time()
+        return start, receipt
+
+    def test_wait_initial_nmea_pps_fallback_and_holdover(self):
+        g = self.g
+        self.assertIsNone(g.clock.now_us())
+        self.assertEqual(g.clock_status(),'WAIT')
+        self.assertEqual(ntp_quality(g)[:3],(3,16,-15))
+        start, receipt = self.sample(0)
+        self.assertEqual(g.clock.last_label,'NMEA SAT')
+        self.assertEqual(g.clock.raw_offset_us,EPOCH*US+83000-receipt)
+        self.sample(1)
+        self.sample(2)
+        self.assertEqual(g.clock.last_label,'PPS')
+        self.assertEqual(g.gga_latency_ns,40000000)
+        for i in range(3,12): self.sample(i,extra=40000+(i%2)*1000)
+        self.assertGreater(g.gga_latency_samples,8)
+        self.assertGreater(g.gga_latency_jitter_ns,0)
+        learned = g.gga_latency_ns
+        self.assertIsNotNone(g.clock.pps_jitter.us)
+        start, receipt = self.sample(12,edge=False,extra=40000)
+        self.assertEqual(g.clock.last_label,'NMEA SAT')
+        self.assertEqual(g.gga_latency_ns,learned)
+        self.assertEqual(g.clock.raw_offset_us,(EPOCH+12)*US+80000+learned//1000-receipt)
+        self.assertLess(abs(g.clock.at(receipt)-((EPOCH+12)*US+receipt-start)),10000)
+        self.sample(13,edge=False,extra=50000)
+        self.assertGreater(g.clock.nmea_jitter.us,0)
+        self.assertGreater(dispersion_ns(g.clock.state,self.mono.tick),5000000)
+        self.mono.tick += 3000000
+        self.assertEqual(g.clock_status(),'HOLDOVER')
+        self.assertIsNotNone(g.clock.now_us())
+        self.assertEqual(ntp_quality(g)[:3],(3,16,-15))
+
+    def test_dated_sentence_without_gga_initializes_display_only(self):
+        self.mono.tick = 200000
+        self.g._date_sample(EPOCH,'120000',self.mono.tick,'A',250000000,96)
+        self.assertEqual(self.g.clock.last_label,'NMEA')
+        self.assertEqual(self.g.clock.now_us(),EPOCH*US+250000+100000+3000)
+        self.assertFalse(self.g.clock.fresh(self.mono.tick))
+
+    def test_ntp_packet_uses_snapshot_quality_in_both_paths(self):
+        for i in range(4): self.sample(i)
+        g = self.g
+        request = bytes([0x23])+bytes(47)
+        tick = self.mono.tick
+        received = g.clock.at(tick)
+        prefix = ntp_prefix_snapshot(request,received,g.clock.state,tick)
+        packet = ntp_reply(request,received,g,transmit_us=received)
+        self.assertEqual(len(packet),48)
+        self.assertEqual(packet[:40],prefix)
+        li_mode,stratum,poll,precision,delay,disp,refid = struct.unpack('!BBbbII4s',packet[:16])
+        self.assertEqual((li_mode,stratum,precision,delay,refid),(0x24,1,-15,0,b'PPS\0'))
+        self.assertGreater(disp,0)
+        self.assertEqual(disp,dispersion_fixed(ntp_quality(g)[3]))
+        self.assertGreater(dispersion_ns(g.clock.state,tick+US),dispersion_ns(g.clock.state,tick))
+        self.mono.tick += 3*US
+        self.assertIsNone(ntp_reply(request,received,g))
+
+    def test_jitter_separates_sources(self):
+        c = Clock(self.mono)
+        for i,err in enumerate((0,10000,-10000)):
+            c.update(EPOCH*US+i*US+err,i*US,'NMEA SAT')
+        self.assertGreater(c.nmea_jitter.us,0)
+        c.update(EPOCH*US+3*US,3*US,'PPS')
+        self.assertIsNone(c.pps_jitter.us)
+        c.update(EPOCH*US+4*US+500,4*US,'PPS')
+        self.assertEqual(c.pps_jitter.us,500)
+        self.assertGreater(c.uncertainty_us,1000)
+
+
+class TrackTests(unittest.TestCase):
+    def test_recent_archive_and_ring(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'track.csv'
+            archived = [(EPOCH+i*60,470000000+i,150000000,30000) for i in range(5)]
+            path.write_bytes(HEADER+b''.join(csv_row(r) for r in archived))
+            s=Store(max_records=4,memory=256*1024,archive=str(path))
+            ram=[(EPOCH+i*60,470000000+i,150000000,30000) for i in range(5,8)]
+            for r in ram: s.add(*r)
+            expected = [csv_row(r).decode().strip() for r in reversed((archived+ram)[-6:])]
+            self.assertEqual(s.recent(),expected)
+            self.assertEqual(b''.join(s.csv()),HEADER+b''.join(csv_row(r) for r in archived+ram))
+            self.assertEqual(s.recent(0),[])
+
+    def test_ring_wrap(self):
+        s=Store(max_records=4,memory=256*1024)
+        records=[(EPOCH+i*60,470000000+i,150000000,30000) for i in range(8)]
+        for r in records: s.add(*r)
+        self.assertEqual(s.recent(),[csv_row(r).decode().strip() for r in reversed(records[-4:])])
+
+
+class FakeClient:
+    def __init__(self,path):
+        self.buf=b'GET '+path+b' HTTP/1.1\r\n\r\n'
+        self.output=b''
+    def write(self,data): self.output+=data
+    def stream(self,source):
+        for chunk in source: self.write(chunk)
+
+
+class RouteTests(unittest.TestCase):
+    def test_page_order_and_routes(self):
+        order=[PAGES[i-1][0] for i in PAGE_ORDER]
+        self.assertEqual(order,['TIME','TIME STAT','SYS STAT','SYS STAT 2','SYS LOG','LORA','LORA STAT','NAV','NAV ECEF','NAV ECI','NAV STAT','NAV SKY','NAV TRACK','ASTRO SUN','ASTRO MOON'])
+        svc=Services.__new__(Services)
+        svc.webui=None
+        svc.status_json=lambda path: {'endpoint':path}
+        svc.page_text=lambda page: PAGES[page-1][0]
+        svc.store=Store(max_records=1,memory=256*1024)
+        for title,html,route in PAGES:
+            c=FakeClient(html.encode())
+            svc.http(c)
+            self.assertIn(b'200 OK',c.output)
+            self.assertIn(b'<h1>'+title.encode()+b'</h1>',c.output)
+            self.assertIn(route.encode(),c.output)
+        for path in JSON_ROUTES:
+            c=FakeClient(path)
+            svc.http(c)
+            self.assertIn(b'Content-Type: application/json',c.output)
+            self.assertIn(path,c.output)
+        for path in CSV_ROUTES:
+            c=FakeClient(path)
+            svc.http(c)
+            self.assertIn(b'Content-Type: text/csv',c.output)
+            self.assertIn(HEADER,c.output)
+        for path in (b'/1',b'/send',b'/performance.json',b'/position.json'):
+            c=FakeClient(path)
+            svc.http(c)
+            self.assertIn(b'404 Not Found',c.output)
+
+
+if __name__ == '__main__':
+    unittest.main()
