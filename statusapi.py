@@ -47,6 +47,8 @@ def snapshot(a,c,path):
                    clock_precision=getattr(a,'clock_precision',None),
                    kalman=clock.filter_diagnostics,
                    latency_kalman=g.latency_diagnostics(tick),
+                   gps_baud=g.gps_baud,
+                   gps_uart=getattr(a,'gps_uart_status',None),
                    wire_delay_us=g.wire_delay_us,
                    manual_calibration_us=g.calibration_ns//1000,
                    learned_latency_us=None if g.gga_latency_ns is None else g.gga_latency_ns//1000,

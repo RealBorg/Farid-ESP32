@@ -153,6 +153,37 @@ class GNSS:
         self.last_sync_ms = None
         self.last_clock_sample = None
 
+    @guarded
+    def set_baud(self, baud, invalidate=False):
+        if type(baud) is not int or baud <= 0:
+            raise ValueError('invalid GNSS baud')
+        if baud == self.gps_baud and not invalidate:
+            return
+        self.gps_baud = baud
+        # Receiver output scheduling can change with baud. Do not mix
+        # calibration samples or frequency baselines across a transition.
+        self.gga_latency_ns = self.gga_latency_jitter_ns = None
+        self.gga_latency_samples = self.gga_latency_rejected = 0
+        self._latency_jitter = Jitter()
+        self._latency_filter = ScalarKalman(variance=LATENCY_INITIAL_SIGMA_US**2,
+                                            process=LATENCY_PROCESS_US2)
+        self._latency_tick = None
+        self.latency_measurement_sigma_us = LATENCY_INITIAL_SIGMA_US
+        self.wire_delay_us = None
+        self._gga_time = self._dated_time = None
+        self.last_clock_sample = None
+        self.pps.reset()
+        c = self.clock
+        c.nmea_jitter = Jitter()
+        c._source_sample.pop('NMEA',None)
+        c._frequency_window = None
+        # Retain oscillator history and extrapolated UTC, but never serve a
+        # pre-change reference as synchronized NTP.
+        state = c.state
+        if state[0] is not None:
+            c.state = state[:4]+('HOLDOVER',)+state[5:]
+        self.synced = self.coarse = False
+
     def uptime(self):
         return self.pps.poll()//1000
 

@@ -13,7 +13,10 @@ IP = ''  # set static IPv4 or leave IP/NETMASK/GATEWAY empty for DHCP
 NETMASK = ''
 GATEWAY = ''
 DNS = ''
-GPS_BAUD = 9600
+# L76K starts at 9600; detect its current speed and request 115200.
+# External GNSS on V3 retains fixed 9600 unless explicitly configured.
+GPS_BAUD = 115200 if BOARD == 'V4.3' else 9600
+GPS_AUTO_BAUD = BOARD == 'V4.3'  # PCAS01 only for compatible CASIC receivers
 GPS_TIME_CALIBRATION_MS = 0  # signed receiver delay before PPS calibration; learned latency supersedes it
 LORA_PORT = 23
 # Waveshare USB-to-LoRa-HF compatible settings (raw LoRa, stream mode).

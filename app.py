@@ -7,6 +7,7 @@ import network
 import select
 import config as C
 from gnss import GNSS, checksum_ok, command, hemisphere
+from gnss_uart import negotiate as negotiate_gnss_uart, valid_nmea
 from radio import Radio
 from rfparams import settings as rf_settings, BW_HZ
 from hardware import Board
@@ -136,6 +137,7 @@ class App:
         self.gps_buf = b''
         self.last_nmea = None
         self.gps_config_sent = False
+        self.gps_uart_status = None
         self.messages = []
         self.radio = self.oled = self.uart = self.adc = self.services = None
         self.idle_poll = Readiness()
@@ -241,9 +243,30 @@ class App:
                 self.gps_power = Pin(34, Pin.OUT, value=0)
                 sleep_ms(150)
                 self.gps_reset.value(1)
-            self.uart = UART(1, baudrate=C.GPS_BAUD, bits=8, parity=None, stop=1,
+            previous_baud = self.gps.gps_baud
+            self.uart = UART(1, baudrate=previous_baud, bits=8, parity=None, stop=1,
                              rx=Pin(self.board.gps_rx), tx=Pin(self.board.gps_tx),
                              rxbuf=4096, timeout=0, timeout_char=0)
+            # On standby resume the receiver must be awake before probing.
+            # No GNSS worker or cooperative UART polling is active yet.
+            if resume and self.board.fem:
+                self.gps_wake.value(1)
+            if getattr(C,'GPS_AUTO_BAUD',self.board.fem):
+                def set_baud(rate):
+                    self.uart.init(baudrate=rate, bits=8, parity=None, stop=1,
+                                   rx=Pin(self.board.gps_rx), tx=Pin(self.board.gps_tx),
+                                   rxbuf=4096, timeout=0, timeout_char=0)
+                self.gps_uart_status = negotiate_gnss_uart(
+                    self.uart, set_baud, C.GPS_BAUD, time, previous=previous_baud)
+                self.gps.set_baud(self.gps_uart_status['baud'],
+                                  invalidate=self.gps_uart_status['change_attempted'])
+                if self.gps_uart_status['change_attempted']:
+                    self.gps_config_sent = False
+                self.log_event('GNSS UART baud:', self.gps_uart_status)
+            else:
+                self.gps_uart_status = {'target_baud':C.GPS_BAUD,'baud':previous_baud,
+                                        'verified':False,'state':'manual'}
+            self.gps_buf = b''
             if not self.threaded_io:
                 self.idle_poll.register(self.uart, select.POLLIN)
             self.log_event('GNSS UART ready')
@@ -256,6 +279,18 @@ class App:
             except Exception as e:
                 self.log_event('PPS init failed; NMEA timing:', e)
         except Exception as e:
+            # Never start a reader using a possibly mismatched baud after
+            # an exception during UART initialization or negotiation.
+            uart = self.uart
+            self.uart = None
+            if uart is not None:
+                if not self.threaded_io:
+                    try: self.idle_poll.unregister(uart)
+                    except (KeyError, OSError, ValueError): pass
+                try: uart.deinit()
+                except OSError: pass
+            self.gps_uart_status = {'target_baud':C.GPS_BAUD, 'baud':None,
+                                    'verified':False, 'state':'error', 'error':str(e)}
             self.log_event('GNSS init failed:', e)
 
     def init_battery(self):
@@ -315,7 +350,7 @@ class App:
             wire_bytes = len(raw)+1  # include the actual CR/LF terminator
             # Estimate earlier completion from bytes following this newline.
             # Does not correct unknown UART buffering/scheduling delay.
-            line_tick = time.ticks_add(received_us, -(len(self.gps_buf)*10000000//C.GPS_BAUD))
+            line_tick = time.ticks_add(received_us, -(len(self.gps_buf)*10000000//self.gps.gps_baud))
             raw = raw.rstrip(b'\r')
             if not raw.startswith(b'$') or len(raw)>250:
                 continue
@@ -331,6 +366,13 @@ class App:
                     if self.gps_fixes.put(fix): self.last_queued_fix = fix
             elif self.gps.fix_observation is not self.position.record:
                 self.position.update(self.gps.fix_observation)
+            if valid_nmea(raw):
+                status = self.gps_uart_status
+                if status is not None and not status.get('verified'):
+                    # Late output at the selected baud can validate the UART.
+                    # Never silently mark a failed speed transition successful.
+                    self.gps_uart_status = dict(status, verified=True,
+                        state='late_nmea' if status['state'] != 'manual' else 'manual')
             if not self.gps_config_sent and checksum_ok(line):
                 # Wait until the receiver is actually sending valid NMEA.
                 self.gps_config_sent = True
@@ -777,7 +819,6 @@ class App:
         self.init_gps(resume=resume)
         self.gnss_enabled = self.uart is not None
         if self.gnss_enabled and resume:
-            self.gps_wake.value(1)  # UART and PPS ready before receiver wakes
             self.gnss_standby = False
             self.log_event('GNSS resumed')
         if self.gnss_enabled and self.threaded_io:

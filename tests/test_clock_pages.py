@@ -17,7 +17,8 @@ if not hasattr(time, 'ticks_us'):
 from timebase import Clock, US, Jitter, ScalarKalman
 from clock_precision import benchmark, ntp_exponent
 from clocksvc import dispersion_fixed, dispersion_ns, ntp_prefix_snapshot, ntp_reply, ntp_quality
-from gnss import GNSS
+from gnss import GNSS, command
+from gnss_uart import negotiate, valid_nmea
 from pages import PAGES, PAGE_ORDER, HTML_ROUTES, JSON_ROUTES, CSV_ROUTES
 from store import Store, HEADER, csv_row
 from net import Services
@@ -231,6 +232,89 @@ class KalmanTests(unittest.TestCase):
         self.assertEqual(ntp_exponent(1000000000),0)
         self.assertEqual(ntp_exponent(500000000),-1)
         self.assertEqual(ntp_exponent(500000001),0)
+
+
+class UARTNegotiationTests(unittest.TestCase):
+    class Timer:
+        now = 0
+        def ticks_ms(self): return self.now
+        def ticks_diff(self,a,b): return a-b
+        def sleep_ms(self,ms): self.now += ms
+
+    class UART:
+        def __init__(self, receiver_baud, accepts=True):
+            self.receiver_baud = receiver_baud
+            self.accepts = accepts
+            self.baud = 0
+            self.writes = []
+            self.line = command('GNGGA,120000.00,,,,,0,00,99.9,,,,,,')
+        def set_baud(self,baud): self.baud = baud
+        def read(self,n):
+            return self.line if self.baud == self.receiver_baud else None
+        def write(self,data):
+            self.writes.append(data)
+            if self.accepts and data == command('PCAS01,5'):
+                self.receiver_baud = 115200
+            return len(data)
+
+    def test_cold_start_switch_and_checksum(self):
+        u = self.UART(9600)
+        r = negotiate(u,u.set_baud,115200,self.Timer(),timeout_ms=50)
+        self.assertEqual(u.writes,[b'$PCAS01,5*19\r\n'])
+        self.assertEqual(r['detected_baud'],9600)
+        self.assertEqual(r['baud'],115200)
+        self.assertTrue(r['verified'])
+        self.assertTrue(r['changed'])
+
+    def test_warm_reset_does_not_send_command(self):
+        u = self.UART(115200)
+        r = negotiate(u,u.set_baud,115200,self.Timer(),timeout_ms=50)
+        self.assertEqual(u.writes,[])
+        self.assertEqual(r['state'],'already_target')
+        self.assertTrue(r['verified'])
+
+    def test_failed_switch_falls_back(self):
+        u = self.UART(9600,accepts=False)
+        r = negotiate(u,u.set_baud,115200,self.Timer(),timeout_ms=50)
+        self.assertEqual(r['state'],'fallback')
+        self.assertEqual(u.baud,9600)
+        self.assertTrue(r['verified'])
+        self.assertFalse(r['changed'])
+
+    def test_write_error_rechecks_original_baud(self):
+        class FailingUART(self.UART):
+            def write(self,data):
+                raise OSError('UART write failed')
+        u = FailingUART(9600)
+        r = negotiate(u,u.set_baud,115200,self.Timer(),timeout_ms=50)
+        self.assertEqual(r['state'],'fallback')
+        self.assertEqual(r['baud'],9600)
+        self.assertTrue(r['verified'])
+        self.assertIn('write_error',r)
+
+    def test_silent_receiver_is_not_reported_verified(self):
+        u = self.UART(None)
+        r = negotiate(u,u.set_baud,115200,self.Timer(),timeout_ms=50)
+        self.assertFalse(r['verified'])
+        self.assertEqual(r['baud'],9600)
+        self.assertEqual(u.writes,[])
+
+    def test_valid_nmea_excludes_echo_and_bad_checksum(self):
+        self.assertTrue(valid_nmea(command('GNGGA,120000')[:-1]))
+        self.assertFalse(valid_nmea(command('PCAS01,5')[:-1]))
+        self.assertFalse(valid_nmea(b'$GNGGA,120000*00'))
+
+    def test_speed_change_invalidates_latency_and_ntp(self):
+        g = GNSS()
+        g._learn_latency(20000,US)
+        g.clock.update(EPOCH*US,US,'PPS',1000)
+        g.set_baud(115200)
+        self.assertEqual(g.gps_baud,115200)
+        self.assertIsNone(g.gga_latency_ns)
+        self.assertEqual(g.gga_latency_samples,0)
+        self.assertIsNone(g.latency_diagnostics(US))
+        self.assertEqual(g.clock.last_label,'HOLDOVER')
+        self.assertFalse(g.clock.fresh(US))
 
 
 class TrackTests(unittest.TestCase):
