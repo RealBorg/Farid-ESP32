@@ -59,7 +59,7 @@ def snapshot(a,c,path):
                    uncertainty_us=clock.uncertainty_us,offset_us=None if clock.offset_us is None else clock.offset_us+OFFSET*1000000,raw_offset_us=None if clock.raw_offset_us is None else clock.raw_offset_us+OFFSET*1000000,
                    frequency_ppb=clock.frequency_ppb,frequency_interval_seconds=clock.frequency_interval_us//1000000,
                    accumulated_correction_us=clock.accumulated_correction_us,phase_correction_us=clock.phase_correction_us,rate_correction_us=clock.rate_correction_us,
-                   pps=list(g.pps.info()),smoothing=clock.smoothing,satellite_signals=g.signal_count(),fix_mode=g.nav_mode(),
+                   pps=list(g.pps.info()),satellite_signals=g.signal_count(),fix_mode=g.nav_mode(),
                    age_seconds=None if clock.last_sample_us is None else (tick-clock.last_sample_us)/1000000,
                    ntp_available=clock.fresh(tick),
                    ntp={'state':state,'stratum':stratum,'leap':li,'precision':precision,

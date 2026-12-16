@@ -144,6 +144,48 @@ class KalmanTests(unittest.TestCase):
         self.assertLess(abs(c.frequency_ppb-24000),2500)
         self.assertGreater(c.frequency_filter.updates,0)
 
+    def test_both_sources_use_adaptive_phase_gain(self):
+        c = Clock(Mono())
+        for i in range(20):
+            c.update(EPOCH*US+i*US+(i%2)*1000,i*US,'PPS',1000)
+        pps = c.filter_diagnostics['phase_sources']['PPS']
+        self.assertGreater(pps['updates'],0)
+        self.assertGreater(pps['gain'],0)
+        self.assertLess(pps['gain'],1)
+        resets = c.phase_resets
+        tick = 20*US
+        prior = c.at(tick)
+        c.update(prior+20000,tick,'NMEA SAT',5000)
+        self.assertEqual(c.phase_resets,resets)
+        self.assertGreater(c.anchor_us,prior)
+        self.assertLess(c.anchor_us,prior+20000)
+        nmea = c.filter_diagnostics['phase_sources']['NMEA']
+        self.assertEqual(nmea['updates'],1)
+        self.assertGreater(nmea['gain'],0)
+        self.assertLess(nmea['gain'],pps['gain'])
+        self.assertEqual(c.filter_diagnostics['phase_sources']['PPS'],pps)
+        for i in range(21,40):
+            c.update(EPOCH*US+i*US+(i%2)*1000,i*US,'NMEA SAT',5000)
+        prior = c.at(40*US)
+        c.update(prior+1000,40*US,'PPS',1000)
+        self.assertEqual(c.phase_resets,resets)
+        self.assertEqual(c.phase_source_switches,2)
+        self.assertEqual(c.filter_diagnostics['phase_source'],'PPS')
+        self.assertGreater(c.filter_diagnostics['phase_sources']['NMEA']['updates'],1)
+
+    def test_gap_is_predicted_without_forced_phase_reset(self):
+        c = Clock(Mono())
+        c.update(EPOCH*US,US,'PPS',1000)
+        prior = c.at(5*US)
+        c.update(prior+1000,5*US,'PPS',1000)
+        self.assertEqual(c.phase_resets,1)
+        self.assertGreater(c.anchor_us,prior)
+        self.assertLess(c.anchor_us,prior+1000)
+        self.assertIsNone(c.filter_diagnostics['phase_reset_reason'])
+        c.update(c.at(6*US)+300000,6*US,'PPS',1000)
+        self.assertEqual(c.phase_resets,2)
+        self.assertEqual(c.filter_diagnostics['phase_reset_reason'],'discontinuity')
+
     def test_rejected_latency_does_not_inflate_jitter(self):
         g = GNSS()
         for i in range(1,30):

@@ -45,7 +45,6 @@ TRACK_MAX_RECORDS = 16384  # 256 KiB; limited to 1/4 of free heap after 64 KiB r
 POSITION_BEACON_INTERVAL = 0
 POSITION_BEACON_PSK = ""
 WEB_CONFIG_ENABLED = True
-SMOOTHING = 6
 FIRST_SENTENCE = "GNGGA"
 IGNORE_DATE = 0  # required: GPS is the only calendar source
 PPS_ENABLED = True  # soft GPIO IRQ only; False selects NMEA timing

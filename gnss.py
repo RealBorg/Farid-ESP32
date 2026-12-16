@@ -98,10 +98,10 @@ def utc_text(t):
 
 
 class GNSS:
-    def __init__(self, pps_shift=0, smoothing=6, gps_baud=9600, calibration_ms=0, first="GNGGA", precision=PRECISION):
+    def __init__(self, pps_shift=0, gps_baud=9600, calibration_ms=0, first="GNGGA", precision=PRECISION):
         self.lock = RLock()
         self.pps = PPSClock(pps_shift)
-        self.clock = Clock(self.pps, smoothing, precision)
+        self.clock = Clock(self.pps, precision=precision)
         self.first = first.upper().lstrip("$")
         if len(self.first)!=5 or not self.first.endswith("GGA"):
             raise ValueError("FIRST_SENTENCE must identify a GGA sentence")

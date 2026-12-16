@@ -14,7 +14,7 @@ from net import Services, Readiness
 from power import settings as power_settings, bounds as power_bounds
 import loraframe
 from webconfig import load as load_web_config
-from timebase import smoothing_factor, iso_ns
+from timebase import iso_ns
 from clock_precision import benchmark as benchmark_clock_precision
 from ramlog import Log
 from sysstat import VERSION, uptime_text
@@ -110,10 +110,10 @@ class App:
         if self.clock_precision.get('restore_error'):
             self.log_event('Clock precision restore:', self.clock_precision['restore_error'])
         self.log_event('Board:', self.board.name)
-        smoothing = smoothing_factor(getattr(C,'SMOOTHING',6))
         calibration = int(round(C.CALIBRATION*1000)) if hasattr(C,'CALIBRATION') else getattr(C,'GPS_TIME_CALIBRATION_MS',0)
-        self.gps = GNSS(getattr(C,'PPS_SECOND_SHIFT',0), smoothing,
-                        C.GPS_BAUD, calibration, getattr(C,'FIRST_SENTENCE','GNGGA'),
+        self.gps = GNSS(pps_shift=getattr(C,'PPS_SECOND_SHIFT',0),
+                        gps_baud=C.GPS_BAUD, calibration_ms=calibration,
+                        first=getattr(C,'FIRST_SENTENCE','GNGGA'),
                         precision=self.clock_precision['ntp_precision'])
         self.log.clock = self.epoch
         self.log_event('Waiting for GNSS UTC; reset cause:',machine.reset_cause())

@@ -13,12 +13,6 @@ def iso_ns(ns):
     return '%04d-%02d-%02dT%02d:%02d:%02d.%06dZ' % (time.gmtime(sec)[:6]+(frac//1000,))
 
 
-def smoothing_factor(value):
-    if type(value) is not int or not 1 <= value <= 1000:
-        raise ValueError('SMOOTHING must be 1..1000')
-    return value
-
-
 def trunc_div(n, d):
     return n//d if n >= 0 else -((-n)//d)
 
@@ -31,7 +25,13 @@ PRECISION = -15  # fallback when the boot benchmark is unavailable
 PRECISION_US = 31
 # Independent scalar filters, in us (phase/latency) and ppm (frequency).
 # These are initial tuning parameters, not hardware accuracy specifications.
-PHASE_PROCESS_US = 1000.0  # divided by SMOOTHING, per sqrt(second)
+# The physical oscillator is shared by PPS and NMEA; observation noise
+# is source-specific, not the clock's process noise.
+PHASE_PROCESS_US = 1000.0/6.0  # us / sqrt(second), previous default
+PPS_INITIAL_SIGMA_US = 2000.0
+NMEA_INITIAL_SIGMA_US = 5000.0
+PHASE_MIN_SIGMA_US = 250.0
+PHASE_NOISE_WARMUP = 8
 FREQUENCY_PROCESS_PPM2 = 0.0004  # ppm^2 / second
 FREQUENCY_WINDOW_US = 60*US
 FREQUENCY_INITIAL_SIGMA_PPM = 50.0
@@ -122,18 +122,24 @@ def fresh_snapshot(state, tick):
             sample is not None and 0 <= tick-sample <= 2*US)
 
 class Clock:
-    def __init__(self, mono, smoothing=6, precision=PRECISION):
+    def __init__(self, mono, precision=PRECISION):
         self.mono = mono
-        self.smoothing = smoothing_factor(smoothing)
         self.precision = int(precision)
         self.precision_us = precision_us(self.precision)
         self.state = EMPTY[:7]+(self.precision, EMPTY[8])
-        self.phase_filter = ScalarKalman(process=(PHASE_PROCESS_US/self.smoothing)**2)
+        self.phase_filter = ScalarKalman(process=PHASE_PROCESS_US**2)
         self.frequency_filter = ScalarKalman(variance=FREQUENCY_INITIAL_SIGMA_PPM**2,
                                              process=FREQUENCY_PROCESS_PPM2)
         self._frequency_window = None
         self.frequency_rejected = 0
         self.phase_resets = 0
+        self.phase_source_switches = 0
+        self._phase_sources = {
+            'PPS': {'updates': 0, 'gain': None, 'measurement_sigma_us': None,
+                    'innovation_us': None, 'correction_us': None},
+            'NMEA': {'updates': 0, 'gain': None, 'measurement_sigma_us': None,
+                     'innovation_us': None, 'correction_us': None},
+        }
         self.measurement_sigma_us = None
         self.systematic_uncertainty_us = None
         self.posterior_phase_sigma_us = None
@@ -225,18 +231,28 @@ class Clock:
             uncertainty_us = PPS_FLOOR_US if source == 'PPS' else NMEA_UNCALIBRATED_US
         # Successive differences contain two observations' noise. Keep a
         # modest nonzero noise model even when identical samples quantize.
-        default_sigma = 2000.0 if source == 'PPS' else 5000.0
-        sigma = max(250.0, float(self.precision_us),
-                    default_sigma if jitter.samples < 8 else jitter.us/math.sqrt(2.0))
+        default_sigma = PPS_INITIAL_SIGMA_US if source == 'PPS' else NMEA_INITIAL_SIGMA_US
+        sigma = max(PHASE_MIN_SIGMA_US, float(self.precision_us),
+                    default_sigma if jitter.samples < PHASE_NOISE_WARMUP
+                    else jitter.us/math.sqrt(2.0))
         self.measurement_sigma_us = sigma
+        previous_systematic = self.systematic_uncertainty_us
         self.systematic_uncertainty_us = max(0, uncertainty_us)
         dt = 0.0 if sample is None else (tick-sample)/US
         self.frequency_filter.predict(dt)
-        reset = (prior is None or abs(error)>250000 or
-                 (label == 'PPS') != (previous_label == 'PPS') or
-                 (previous_label == 'NMEA' and label != 'NMEA') or
-                 (sample is not None and tick-sample>2500000))
-        self._frequency_observation(tick, source, sigma, reset, label!='NMEA')
+        # Both references update the same phase state. On a reference
+        # transition, allow the new reference to correct a prior source bias.
+        switched = (prior is not None and
+                    ((label == 'PPS') != (previous_label == 'PPS') or
+                     (label == 'NMEA') != (previous_label == 'NMEA')))
+        if switched:
+            self.phase_source_switches += 1
+        reset_reason = ('initial' if prior is None else
+                        'discontinuity' if abs(error)>250000 else None)
+        reset = reset_reason is not None
+        gap = sample is not None and tick-sample>2500000
+        self._frequency_observation(tick, source, sigma, reset or switched or gap,
+                                    label!='NMEA')
         new_rate = max(-500000,min(500000,int(round(self.frequency_filter.value*1000))))
         if reset:
             self.phase_filter.reset(0, sigma*sigma)
@@ -246,11 +262,25 @@ class Clock:
         else:
             # Scalar approximation: propagate frequency uncertainty over the
             # sample interval, without a phase/frequency cross covariance.
-            self.phase_filter.predict(dt, self.frequency_filter.variance*dt*dt)
+            extra = self.frequency_filter.variance*dt*dt
+            if switched:
+                extra += ((previous_systematic or 0)/3.0)**2
+            self.phase_filter.predict(dt, extra)
             correction = self.phase_filter.update(error, sigma*sigma)
             phase = int(round(correction))
             new_anchor = prior+phase
             self.phase_filter.value -= phase  # rebase fractional phase
+        # Replace the diagnostic row rather than mutating published data.
+        previous = self._phase_sources[source]
+        self._phase_sources[source] = {
+            'updates': previous['updates'] + (0 if reset else 1),
+            'gain': None if reset else self.phase_filter.gain,
+            'measurement_sigma_us': sigma,
+            'innovation_us': None if reset else self.phase_filter.innovation,
+            'correction_us': None if reset else phase,
+            'posterior_sigma_us': self.phase_filter.sigma,
+            'last_sample_us': tick,
+        }
         if prior is not None:
             self.rate_correction_us += prior-anchor-(tick-base)
             if label != 'NMEA': self.phase_correction_us += phase
@@ -266,6 +296,11 @@ class Clock:
                       self.precision,freq_sigma_ppb)
         self.filter_diagnostics = {
             'phase': self.phase_filter.diagnostics(),
+            'phase_source': source,
+            'phase_sources': dict(self._phase_sources),
+            'phase_process_us2_per_second': self.phase_filter.process,
+            'phase_source_switches': self.phase_source_switches,
+            'phase_reset_reason': reset_reason,
             'frequency': self.frequency_filter.diagnostics(),
             'phase_sigma_us': self.posterior_phase_sigma_us,
             'measurement_sigma_us': sigma,
