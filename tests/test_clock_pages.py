@@ -2,6 +2,7 @@
 python -m unittest discover -s tests -v
 """
 import struct
+import math
 import tempfile
 import time
 import unittest
@@ -76,7 +77,9 @@ class TimingTests(unittest.TestCase):
         self.assertLess(abs(g.clock.at(receipt)-((EPOCH+12)*US+receipt-start)),10000)
         self.sample(13,edge=False,extra=50000)
         self.assertGreater(g.clock.nmea_jitter.us,0)
-        self.assertGreater(dispersion_ns(g.clock.state,self.mono.tick),5000000)
+        self.assertEqual(g.clock.systematic_uncertainty_us,
+                         math.ceil(3*g.latency_sigma_us(g.clock.last_sample_us)))
+        self.assertGreater(dispersion_ns(g.clock.state,self.mono.tick),0)
         self.mono.tick += 3000000
         self.assertEqual(g.clock_status(),'HOLDOVER')
         self.assertIsNotNone(g.clock.now_us())
@@ -116,7 +119,8 @@ class TimingTests(unittest.TestCase):
         self.assertIsNone(c.pps_jitter.us)
         c.update(EPOCH*US+4*US+500,4*US,'PPS')
         self.assertEqual(c.pps_jitter.us,500)
-        self.assertGreater(c.uncertainty_us,1000)
+        self.assertGreaterEqual(c.uncertainty_us,c.precision_us)
+        self.assertEqual(c.systematic_uncertainty_us,0)
 
 
 class KalmanTests(unittest.TestCase):
@@ -186,6 +190,37 @@ class KalmanTests(unittest.TestCase):
         c.update(c.at(6*US)+300000,6*US,'PPS',1000)
         self.assertEqual(c.phase_resets,2)
         self.assertEqual(c.filter_diagnostics['phase_reset_reason'],'discontinuity')
+
+    def test_pps_dispersion_converges_below_legacy_floor(self):
+        c = Clock(Mono(),precision=-17)
+        for i in range(300):
+            c.update(EPOCH*US+i*US,i*US,'PPS')
+        self.assertEqual(c.systematic_uncertainty_us,0)
+        self.assertLess(c.uncertainty_us,1000)
+        self.assertGreaterEqual(c.uncertainty_us,c.precision_us)
+        self.assertEqual(c.filter_diagnostics['dispersion_at_reference_us'],
+                         c.uncertainty_us)
+        self.assertAlmostEqual(c.measurement_sigma_us,c.precision_us,places=3)
+
+    def test_uncalibrated_latency_prior_then_covariance(self):
+        g = GNSS()
+        self.assertIsNone(g.latency_diagnostics(0))
+        initial = g.latency_sigma_us(0)
+        self.assertGreater(initial,80000)
+        for i in range(1,301):
+            g._learn_latency(20000,i*US)
+        calibrated = g.latency_sigma_us(300*US)
+        self.assertLess(3*calibrated,5000)
+        self.assertGreater(g.latency_sigma_us(3600*US),calibrated)
+        g.set_baud(115200)
+        self.assertEqual(g.latency_sigma_us(3600*US),initial)
+
+    def test_uncalibrated_nmea_cannot_learn_absolute_bias(self):
+        c = Clock(Mono())
+        for i in range(300):
+            c.update(EPOCH*US+i*US,i*US,'NMEA SAT')
+        self.assertGreaterEqual(c.uncertainty_us,250000)
+        self.assertLess(c.posterior_phase_sigma_us,1000)
 
     def test_rejected_latency_does_not_inflate_jitter(self):
         g = GNSS()

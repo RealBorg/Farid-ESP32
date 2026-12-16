@@ -2,9 +2,9 @@
 import time
 from sync import RLock, guarded
 import struct
-from timebase import (Clock, Jitter, ScalarKalman, NS, US, PRECISION, PPS_FLOOR_US,
-                      NMEA_FLOOR_US, NMEA_WARMUP_US, NMEA_UNCALIBRATED_US,
-                      LATENCY_INITIAL_SIGMA_US, LATENCY_PROCESS_US2)
+from timebase import (Clock, Jitter, ScalarKalman, NS, US, PRECISION,
+                      LATENCY_INITIAL_SIGMA_US, LATENCY_UNCALIBRATED_SIGMA_US,
+                      LATENCY_PROCESS_US2)
 import math
 from gnss_data import GNSSData
 from ppsclock import PPSClock
@@ -240,7 +240,7 @@ class GNSS:
         if self.clock.anchor_us is None:
             wire = wire_bytes*10*US//self.gps_baud
             self.clock.update(epoch*US+fraction//1000+wire+self.calibration_ns//1000,
-                              received_us,'NMEA',US)
+                              received_us,'NMEA')
             self.wire_delay_us = wire
             self.sample_sod_us = (epoch%86400)*US+fraction//1000
             self.last_sync_ms = self.uptime()
@@ -256,8 +256,8 @@ class GNSS:
             kf.reset(latency_us, LATENCY_INITIAL_SIGMA_US**2)
         else:
             dt = (tick-self._latency_tick)/US
-            sigma = max(500.0, LATENCY_INITIAL_SIGMA_US if self.gga_latency_samples < 8
-                        else float(self._latency_jitter.us or 0))
+            sigma = self._latency_jitter.measurement_sigma(
+                LATENCY_INITIAL_SIGMA_US,self.clock.precision_us)
             r = sigma*sigma
             error = latency_us-kf.value
             predicted = kf.predicted_variance(dt)
@@ -273,13 +273,22 @@ class GNSS:
         self.gga_latency_samples += 1
         self.gga_latency_jitter_ns = None if self._latency_jitter.us is None else self._latency_jitter.us*1000
 
+    def latency_sigma_us(self, tick):
+        # This is uncertainty in the calibrated *mean delay*, not RMS noise
+        # of individual PPS/UART observations. Before any independent PPS
+        # observation the unknown absolute bias remains unobservable.
+        if self._latency_tick is None:
+            return LATENCY_UNCALIBRATED_SIGMA_US
+        dt = max(0,tick-self._latency_tick)/US
+        return math.sqrt(self._latency_filter.predicted_variance(dt))
+
     def latency_diagnostics(self, tick):
         if self._latency_tick is None:
             return None
         dt = max(0, tick-self._latency_tick)/US
         kf = self._latency_filter
         result = kf.diagnostics()
-        result.update(age_seconds=dt, predicted_sigma_us=math.sqrt(kf.predicted_variance(dt)),
+        result.update(age_seconds=dt, predicted_sigma_us=self.latency_sigma_us(tick),
                       measurement_sigma_us=self.latency_measurement_sigma_us,
                       rejected=self.gga_latency_rejected)
         return result
@@ -300,9 +309,7 @@ class GNSS:
         calibrated = self.gga_latency_ns is not None
         extra = (self.gga_latency_ns if calibrated else self.calibration_ns)//1000
         serial = epoch*US + fraction_us + wire + extra
-        floor = NMEA_FLOOR_US if self.gga_latency_samples >= 8 else NMEA_WARMUP_US
-        uncertainty = (floor + int(math.ceil(3*self.latency_diagnostics(received)['predicted_sigma_us']))
-                       if calibrated else NMEA_UNCALIBRATED_US)
+        uncertainty = int(math.ceil(3*self.latency_sigma_us(received)))
         self.wire_delay_us = wire
         self.sample_sod_us = (epoch%86400)*US+fraction_us
         # Pair the nominal GGA epoch with its preceding pulse. Check the
@@ -315,7 +322,10 @@ class GNSS:
             serial = (epoch+self.pps.shift)*US + dt + correction
             self._learn_latency(self.pps.shift*US+dt+correction-fraction_us-wire, received)
             label = 'PPS'
-            uncertainty = PPS_FLOOR_US if self.clock.pps_jitter.samples >= 8 else 5000
+            # No arbitrary PPS dispersion floor: its observation noise is
+            # represented by the phase covariance. Constant callback bias
+            # cannot be measured by this filter and needs external validation.
+            uncertainty = 0
         elif not plausible:
             self.pps.reset()
         if self.clock.update(serial, received, label, uncertainty):

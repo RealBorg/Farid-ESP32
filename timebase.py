@@ -30,13 +30,15 @@ PRECISION_US = 31
 PHASE_PROCESS_US = 1000.0/6.0  # us / sqrt(second), previous default
 PPS_INITIAL_SIGMA_US = 2000.0
 NMEA_INITIAL_SIGMA_US = 5000.0
-PHASE_MIN_SIGMA_US = 250.0
-PHASE_NOISE_WARMUP = 8
 FREQUENCY_PROCESS_PPM2 = 0.0004  # ppm^2 / second
 FREQUENCY_WINDOW_US = 60*US
 FREQUENCY_INITIAL_SIGMA_PPM = 50.0
 LATENCY_PROCESS_US2 = 25.0  # us^2 / second; calibration ages without PPS
-LATENCY_INITIAL_SIGMA_US = 8000.0
+LATENCY_INITIAL_SIGMA_US = 8000.0  # observation/first PPS calibration prior
+# NMEA without an independent second-boundary reference has an unknown
+# constant receiver/host delay. This prior cannot shrink from NMEA alone.
+# 3 sigma = approximately 250 ms, until the first PPS latency observation.
+LATENCY_UNCALIBRATED_SIGMA_US = 250000.0/3.0
 EMPTY = (None, 0, 0, None, 'WAIT', None, 16000000, PRECISION, 50000)
 
 
@@ -88,12 +90,6 @@ class ScalarKalman:
         return dict(estimate=self.value, sigma=self.sigma, variance=self.variance,
                     gain=self.gain, innovation=self.innovation, updates=self.updates)
 
-PPS_FLOOR_US = 1000  # deferred GPIO callback, not hardware edge capture
-NMEA_FLOOR_US = 5000  # calibrated serial arrival still has scheduling error
-NMEA_WARMUP_US = 50000  # only a few PPS latency observations so far
-NMEA_UNCALIBRATED_US = 250000  # unknown receiver scheduling delay
-
-
 class Jitter:
     """Exponentially weighted RMS innovation, bounded state and integer samples."""
     def __init__(self):
@@ -108,6 +104,16 @@ class Jitter:
         square = min(abs(error), 1000000)**2
         self.variance = square if not self.samples else (7*self.variance+square+7)//8
         self.samples += 1
+
+    def measurement_sigma(self, initial_sigma, precision, difference_factor=1.0):
+        # Exponentially retire the initial observation-noise prior as real
+        # measurements arrive; no fixed warm-up penalty or abrupt threshold.
+        # The measured timer precision is the sole lower bound.
+        weight = (7.0/8.0)**min(self.samples,128)
+        variance = weight*initial_sigma**2
+        if self.samples:
+            variance += (1.0-weight)*self.variance*difference_factor
+        return max(float(precision), math.sqrt(variance))
 
 
 def at_snapshot(state, tick):
@@ -228,13 +234,12 @@ class Clock:
             jitter.observe(innovation)
         self._source_sample[source] = (utc_us,tick)
         if uncertainty_us is None:
-            uncertainty_us = PPS_FLOOR_US if source == 'PPS' else NMEA_UNCALIBRATED_US
-        # Successive differences contain two observations' noise. Keep a
-        # modest nonzero noise model even when identical samples quantize.
+            uncertainty_us = (0 if source == 'PPS' else
+                              int(math.ceil(3*LATENCY_UNCALIBRATED_SIGMA_US)))
+        # Successive differences contain two observations' noise. Keep the
+        # initial noise prior separate from absolute reference uncertainty.
         default_sigma = PPS_INITIAL_SIGMA_US if source == 'PPS' else NMEA_INITIAL_SIGMA_US
-        sigma = max(PHASE_MIN_SIGMA_US, float(self.precision_us),
-                    default_sigma if jitter.samples < PHASE_NOISE_WARMUP
-                    else jitter.us/math.sqrt(2.0))
+        sigma = jitter.measurement_sigma(default_sigma,self.precision_us,0.5)
         self.measurement_sigma_us = sigma
         previous_systematic = self.systematic_uncertainty_us
         self.systematic_uncertainty_us = max(0, uncertainty_us)
@@ -305,6 +310,9 @@ class Clock:
             'phase_sigma_us': self.posterior_phase_sigma_us,
             'measurement_sigma_us': sigma,
             'systematic_uncertainty_us': self.systematic_uncertainty_us,
+            'phase_uncertainty_3sigma_us': 3*self.posterior_phase_sigma_us,
+            'precision_bound_us': self.precision_us,
+            'dispersion_at_reference_us': uncertainty,
             'frequency_sigma_ppb': freq_sigma_ppb,
             'frequency_window_seconds': self.frequency_interval_us/US,
             'frequency_pending_seconds': None if self._frequency_window is None else
