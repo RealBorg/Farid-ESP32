@@ -25,10 +25,69 @@ def trunc_div(n, d):
 
 # Immutable tuple layout; one writer (GNSS), any number of readers.
 # anchor UTC, anchor monotonic, rate ppb, last sample, source, reference UTC,
-# estimated reference uncertainty in us. Publish the entire tuple atomically.
-EMPTY = (None, 0, 0, None, 'WAIT', None, 16000000)
-PRECISION = -15
-PRECISION_US = 31  # ceil(2**-15 seconds in microseconds)
+# estimated reference uncertainty in us, NTP precision exponent, frequency sigma ppb.
+# Publish the entire tuple atomically.
+PRECISION = -15  # fallback when the boot benchmark is unavailable
+PRECISION_US = 31
+# Independent scalar filters, in us (phase/latency) and ppm (frequency).
+# These are initial tuning parameters, not hardware accuracy specifications.
+PHASE_PROCESS_US = 1000.0  # divided by SMOOTHING, per sqrt(second)
+FREQUENCY_PROCESS_PPM2 = 0.0004  # ppm^2 / second
+FREQUENCY_WINDOW_US = 60*US
+FREQUENCY_INITIAL_SIGMA_PPM = 50.0
+LATENCY_PROCESS_US2 = 25.0  # us^2 / second; calibration ages without PPS
+LATENCY_INITIAL_SIGMA_US = 8000.0
+EMPTY = (None, 0, 0, None, 'WAIT', None, 16000000, PRECISION, 50000)
+
+
+def precision_us(exponent):
+    if exponent >= 0:
+        return US << exponent
+    scale = 1 << -exponent
+    return max(1, (US+scale-1)//scale)
+
+
+class ScalarKalman:
+    """Random-walk scalar estimate; variance and process noise in state units."""
+    def __init__(self, value=0.0, variance=1.0, process=0.0):
+        self.value = float(value)
+        self.variance = float(variance)
+        self.process = float(process)
+        self.gain = 0.0
+        self.innovation = None
+        self.updates = 0
+
+    def predicted_variance(self, dt):
+        return self.variance + self.process*max(0.0, dt)
+
+    def predict(self, dt, extra_variance=0.0):
+        self.variance = self.predicted_variance(dt)+max(0.0, extra_variance)
+
+    def reset(self, value, variance):
+        self.value = float(value)
+        self.variance = max(1e-12, float(variance))
+        self.gain = 0.0
+        self.innovation = None
+
+    def update(self, observation, measurement_variance):
+        r = max(1e-12, float(measurement_variance))
+        s = self.variance+r
+        self.gain = self.variance/s
+        self.innovation = observation-self.value
+        self.value += self.gain*self.innovation
+        # Algebraically equivalent to (1-K)*P, without cancellation.
+        self.variance = max(1e-12, self.variance*r/s)
+        self.updates += 1
+        return self.value
+
+    @property
+    def sigma(self):
+        return math.sqrt(self.variance)
+
+    def diagnostics(self):
+        return dict(estimate=self.value, sigma=self.sigma, variance=self.variance,
+                    gain=self.gain, innovation=self.innovation, updates=self.updates)
+
 PPS_FLOOR_US = 1000  # deferred GPIO callback, not hardware edge capture
 NMEA_FLOOR_US = 5000  # calibrated serial arrival still has scheduling error
 NMEA_WARMUP_US = 50000  # only a few PPS latency observations so far
@@ -63,10 +122,22 @@ def fresh_snapshot(state, tick):
             sample is not None and 0 <= tick-sample <= 2*US)
 
 class Clock:
-    def __init__(self, mono, smoothing=6):
+    def __init__(self, mono, smoothing=6, precision=PRECISION):
         self.mono = mono
         self.smoothing = smoothing_factor(smoothing)
-        self.state = EMPTY
+        self.precision = int(precision)
+        self.precision_us = precision_us(self.precision)
+        self.state = EMPTY[:7]+(self.precision, EMPTY[8])
+        self.phase_filter = ScalarKalman(process=(PHASE_PROCESS_US/self.smoothing)**2)
+        self.frequency_filter = ScalarKalman(variance=FREQUENCY_INITIAL_SIGMA_PPM**2,
+                                             process=FREQUENCY_PROCESS_PPM2)
+        self._frequency_window = None
+        self.frequency_rejected = 0
+        self.phase_resets = 0
+        self.measurement_sigma_us = None
+        self.systematic_uncertainty_us = None
+        self.posterior_phase_sigma_us = None
+        self.filter_diagnostics = {}
         self.frequency_interval_us = 0
         self.accumulated_correction_us = 0
         self.phase_correction_us = 0
@@ -107,11 +178,34 @@ class Clock:
     @property
     def uncertainty_us(self): return self.state[6]
 
+    def _frequency_observation(self, tick, source, sigma, reset, qualified):
+        # Use non-overlapping same-source baselines. Differencing absolute
+        # offsets as integers avoids floating-point loss at Unix-epoch scale.
+        if reset or not qualified:
+            self._frequency_window = None
+        if not qualified:
+            return
+        window = self._frequency_window
+        if window is None or window[2] != source:
+            self._frequency_window = (tick, self.raw_offset_us, source, sigma)
+            return
+        elapsed = tick-window[0]
+        if elapsed < FREQUENCY_WINDOW_US:
+            return
+        self._frequency_window = None
+        dt = elapsed/US
+        observed_ppm = (self.raw_offset_us-window[1])/dt
+        # Endpoint noise, not the fixed source bias (which cancels).
+        r = max(0.05**2, (window[3]**2+sigma**2)/(dt*dt))
+        if abs(observed_ppm) > 500:
+            self.frequency_rejected += 1
+            return
+        self.frequency_filter.update(observed_ppm, r)
+        self.frequency_interval_us = elapsed
+
     def update(self, utc_us, tick, label, uncertainty_us=None):
-        # Only the GNSS owner writes. Initial alignment and forced phase steps
-        # are not oscillator corrections. Include already applied rate drift
-        # as well as incremental smoothing, otherwise feedback underestimates
-        # the required oscillator correction.
+        # One writer. All filter math is relative; UTC and monotonic anchors
+        # remain integer microseconds, and NTP consumes only the snapshot.
         old = self.state
         anchor, base, rate, sample, previous_label, _ = old[:6]
         if sample is not None and tick <= sample: return False
@@ -122,8 +216,6 @@ class Clock:
         source = 'PPS' if label == 'PPS' else 'NMEA'
         jitter = self.pps_jitter if source == 'PPS' else self.nmea_jitter
         last = self._source_sample.get(source)
-        # Compare successive observations of the same source, not a phase
-        # step between PPS and serial or a long interval across an outage.
         if last is not None and 0 < tick-last[1] <= 2500000:
             elapsed = tick-last[1]
             innovation = utc_us-last[0]-elapsed-trunc_div(elapsed*rate,NS)
@@ -131,26 +223,59 @@ class Clock:
         self._source_sample[source] = (utc_us,tick)
         if uncertainty_us is None:
             uncertainty_us = PPS_FLOOR_US if source == 'PPS' else NMEA_UNCALIBRATED_US
+        # Successive differences contain two observations' noise. Keep a
+        # modest nonzero noise model even when identical samples quantize.
+        default_sigma = 2000.0 if source == 'PPS' else 5000.0
+        sigma = max(250.0, float(self.precision_us),
+                    default_sigma if jitter.samples < 8 else jitter.us/math.sqrt(2.0))
+        self.measurement_sigma_us = sigma
+        self.systematic_uncertainty_us = max(0, uncertainty_us)
+        dt = 0.0 if sample is None else (tick-sample)/US
+        self.frequency_filter.predict(dt)
         reset = (prior is None or abs(error)>250000 or
                  (label == 'PPS') != (previous_label == 'PPS') or
                  (previous_label == 'NMEA' and label != 'NMEA') or
                  (sample is not None and tick-sample>2500000))
-        phase = 0 if reset else trunc_div(error,self.smoothing)
+        self._frequency_observation(tick, source, sigma, reset, label!='NMEA')
+        new_rate = max(-500000,min(500000,int(round(self.frequency_filter.value*1000))))
+        if reset:
+            self.phase_filter.reset(0, sigma*sigma)
+            self.phase_resets += 1
+            phase = 0
+            new_anchor = utc_us
+        else:
+            # Scalar approximation: propagate frequency uncertainty over the
+            # sample interval, without a phase/frequency cross covariance.
+            self.phase_filter.predict(dt, self.frequency_filter.variance*dt*dt)
+            correction = self.phase_filter.update(error, sigma*sigma)
+            phase = int(round(correction))
+            new_anchor = prior+phase
+            self.phase_filter.value -= phase  # rebase fractional phase
         if prior is not None:
             self.rate_correction_us += prior-anchor-(tick-base)
-            # Unqualified NMEA is not evidence for a new frequency estimate.
             if label != 'NMEA': self.phase_correction_us += phase
         self.accumulated_correction_us = self.rate_correction_us+self.phase_correction_us
-        self.frequency_interval_us = tick  # uptime from monotonic initialization
-        # Avoid noisy startup estimates; update on qualified non-step samples.
-        if tick >= 60*US and not reset and label != 'NMEA':
-            rate = max(-500000,min(500000,trunc_div(self.accumulated_correction_us*1000000000,tick)))
-        new_anchor = utc_us if reset else prior+phase
         if reset and (error is None or abs(error)>250000): self.revision += 1
-        # Include source uncertainty, a conservative three-RMS jitter term,
-        # and residual phase still present after the filtered correction.
-        floor = max(PRECISION_US, uncertainty_us)
-        residual = abs(utc_us-new_anchor)
-        uncertainty = floor + 3*(jitter.us or 0) + residual
-        self.state = (new_anchor,tick,rate,tick,label,new_anchor,uncertainty)
+        self.posterior_phase_sigma_us = self.phase_filter.sigma
+        # Root dispersion estimates uncertainty of the filtered clock, not
+        # RMS of raw observations. Systematic source errors are not averaged.
+        uncertainty = max(self.precision_us, int(math.ceil(
+            self.systematic_uncertainty_us+3*self.posterior_phase_sigma_us)))
+        freq_sigma_ppb = int(math.ceil(self.frequency_filter.sigma*1000))
+        self.state = (new_anchor,tick,new_rate,tick,label,new_anchor,uncertainty,
+                      self.precision,freq_sigma_ppb)
+        self.filter_diagnostics = {
+            'phase': self.phase_filter.diagnostics(),
+            'frequency': self.frequency_filter.diagnostics(),
+            'phase_sigma_us': self.posterior_phase_sigma_us,
+            'measurement_sigma_us': sigma,
+            'systematic_uncertainty_us': self.systematic_uncertainty_us,
+            'frequency_sigma_ppb': freq_sigma_ppb,
+            'frequency_window_seconds': self.frequency_interval_us/US,
+            'frequency_pending_seconds': None if self._frequency_window is None else
+                (tick-self._frequency_window[0])/US,
+            'frequency_rejected': self.frequency_rejected,
+            'phase_resets': self.phase_resets,
+            'filtered_residual_us': utc_us-new_anchor,
+        }
         return True

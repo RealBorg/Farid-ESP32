@@ -44,6 +44,9 @@ def snapshot(a,c,path):
         if path=='/time.json': return out
         li,stratum,precision,dispersion,refid,reference,state=ntp_quality(g)
         out.update(timebase='ticks_us',
+                   clock_precision=getattr(a,'clock_precision',None),
+                   kalman=clock.filter_diagnostics,
+                   latency_kalman=g.latency_diagnostics(tick),
                    wire_delay_us=g.wire_delay_us,
                    manual_calibration_us=g.calibration_ns//1000,
                    learned_latency_us=None if g.gga_latency_ns is None else g.gga_latency_ns//1000,

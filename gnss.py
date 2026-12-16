@@ -2,7 +2,10 @@
 import time
 from sync import RLock, guarded
 import struct
-from timebase import Clock, Jitter, NS, US, PPS_FLOOR_US, NMEA_FLOOR_US, NMEA_WARMUP_US, NMEA_UNCALIBRATED_US
+from timebase import (Clock, Jitter, ScalarKalman, NS, US, PRECISION, PPS_FLOOR_US,
+                      NMEA_FLOOR_US, NMEA_WARMUP_US, NMEA_UNCALIBRATED_US,
+                      LATENCY_INITIAL_SIGMA_US, LATENCY_PROCESS_US2)
+import math
 from gnss_data import GNSSData
 from ppsclock import PPSClock
 
@@ -95,10 +98,10 @@ def utc_text(t):
 
 
 class GNSS:
-    def __init__(self, pps_shift=0, smoothing=6, gps_baud=9600, calibration_ms=0, first="GNGGA"):
+    def __init__(self, pps_shift=0, smoothing=6, gps_baud=9600, calibration_ms=0, first="GNGGA", precision=PRECISION):
         self.lock = RLock()
         self.pps = PPSClock(pps_shift)
-        self.clock = Clock(self.pps, smoothing)
+        self.clock = Clock(self.pps, smoothing, precision)
         self.first = first.upper().lstrip("$")
         if len(self.first)!=5 or not self.first.endswith("GGA"):
             raise ValueError("FIRST_SENTENCE must identify a GGA sentence")
@@ -118,6 +121,10 @@ class GNSS:
         self.gga_latency_samples = 0
         self.gga_latency_rejected = 0
         self._latency_jitter = Jitter()
+        self._latency_filter = ScalarKalman(variance=LATENCY_INITIAL_SIGMA_US**2,
+                                            process=LATENCY_PROCESS_US2)
+        self._latency_tick = None
+        self.latency_measurement_sigma_us = LATENCY_INITIAL_SIGMA_US
         self._gga_time = None  # (HHMMSS, fraction, received ticks, wire delay ns, fixed, PPS edge)
         self._dated_time = None  # (epoch, HHMMSS, received ticks, RMC status or None)
         self.gga_second = None
@@ -207,24 +214,44 @@ class GNSS:
             self.sample_sod_us = (epoch%86400)*US+fraction//1000
             self.last_sync_ms = self.uptime()
 
-    def _learn_latency(self, latency_us):
-        # Estimate extra receiver/host latency beyond UART serialization.
-        # The manual correction is only a fallback before the first PPS lock.
-        old = self.gga_latency_ns
-        if old is None:
-            self.gga_latency_ns = latency_us*1000
+    def _learn_latency(self, latency_us, tick=None):
+        # Learn receiver/host latency beyond UART serialization. Only accepted
+        # PPS pairs update the calibration and its measurement-noise estimate.
+        if tick is None: tick = self.pps.poll()
+        if self._latency_tick is not None and tick <= self._latency_tick:
+            return
+        kf = self._latency_filter
+        if self._latency_tick is None:
+            kf.reset(latency_us, LATENCY_INITIAL_SIGMA_US**2)
         else:
-            error = latency_us-old//1000
-            # A large isolated UART scheduling stall is not a new calibration.
-            if self.gga_latency_samples >= 8 and abs(error) > max(100000,6*(self._latency_jitter.us or 0)):
+            dt = (tick-self._latency_tick)/US
+            sigma = max(500.0, LATENCY_INITIAL_SIGMA_US if self.gga_latency_samples < 8
+                        else float(self._latency_jitter.us or 0))
+            r = sigma*sigma
+            error = latency_us-kf.value
+            predicted = kf.predicted_variance(dt)
+            if self.gga_latency_samples >= 8 and abs(error) > max(100000,6*math.sqrt(predicted+r)):
                 self.gga_latency_rejected += 1
-                self._latency_jitter.observe(error)
-                self.gga_latency_jitter_ns = self._latency_jitter.us*1000
                 return
-            self._latency_jitter.observe(error)
-            self.gga_latency_ns = (7*old+latency_us*1000)//8
+            kf.predict(dt)
+            kf.update(latency_us, r)
+            self._latency_jitter.observe(int(round(error)))
+            self.latency_measurement_sigma_us = sigma
+        self._latency_tick = tick
+        self.gga_latency_ns = int(round(kf.value*1000))
         self.gga_latency_samples += 1
         self.gga_latency_jitter_ns = None if self._latency_jitter.us is None else self._latency_jitter.us*1000
+
+    def latency_diagnostics(self, tick):
+        if self._latency_tick is None:
+            return None
+        dt = max(0, tick-self._latency_tick)/US
+        kf = self._latency_filter
+        result = kf.diagnostics()
+        result.update(age_seconds=dt, predicted_sigma_us=math.sqrt(kf.predicted_variance(dt)),
+                      measurement_sigma_us=self.latency_measurement_sigma_us,
+                      rejected=self.gga_latency_rejected)
+        return result
 
     def _apply_gga_time(self):
         # The late RMC/ZDA supplies date; the GGA receipt supplies phase.
@@ -243,7 +270,7 @@ class GNSS:
         extra = (self.gga_latency_ns if calibrated else self.calibration_ns)//1000
         serial = epoch*US + fraction_us + wire + extra
         floor = NMEA_FLOOR_US if self.gga_latency_samples >= 8 else NMEA_WARMUP_US
-        uncertainty = (floor + 3*((self.gga_latency_jitter_ns or 0)//1000)
+        uncertainty = (floor + int(math.ceil(3*self.latency_diagnostics(received)['predicted_sigma_us']))
                        if calibrated else NMEA_UNCALIBRATED_US)
         self.wire_delay_us = wire
         self.sample_sod_us = (epoch%86400)*US+fraction_us
@@ -255,7 +282,7 @@ class GNSS:
             dt = received-edge
             correction = dt*self.clock.frequency_ppb//1000000000
             serial = (epoch+self.pps.shift)*US + dt + correction
-            self._learn_latency(self.pps.shift*US+dt+correction-fraction_us-wire)
+            self._learn_latency(self.pps.shift*US+dt+correction-fraction_us-wire, received)
             label = 'PPS'
             uncertainty = PPS_FLOOR_US if self.clock.pps_jitter.samples >= 8 else 5000
         elif not plausible:

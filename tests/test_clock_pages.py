@@ -14,7 +14,8 @@ if not hasattr(time, 'ticks_us'):
     time.ticks_diff = lambda a, b: a-b
     time.ticks_add = lambda a, b: a+b
 
-from timebase import Clock, US, Jitter
+from timebase import Clock, US, Jitter, ScalarKalman
+from clock_precision import benchmark, ntp_exponent
 from clocksvc import dispersion_fixed, dispersion_ns, ntp_prefix_snapshot, ntp_reply, ntp_quality
 from gnss import GNSS
 from pages import PAGES, PAGE_ORDER, HTML_ROUTES, JSON_ROUTES, CSV_ROUTES
@@ -115,6 +116,79 @@ class TimingTests(unittest.TestCase):
         c.update(EPOCH*US+4*US+500,4*US,'PPS')
         self.assertEqual(c.pps_jitter.us,500)
         self.assertGreater(c.uncertainty_us,1000)
+
+
+class KalmanTests(unittest.TestCase):
+    def test_scalar_convergence_and_ageing(self):
+        k = ScalarKalman(0, 10000, 4)
+        for _ in range(100):
+            k.predict(1)
+            k.update(20, 100)
+        self.assertAlmostEqual(k.value,20,places=3)
+        self.assertLess(k.variance,100)
+        self.assertGreater(k.predicted_variance(60),k.variance)
+
+    def test_phase_posterior_and_frequency_adaptation(self):
+        mono = Mono()
+        c = Clock(mono)
+        for i in range(1201):
+            c.update(EPOCH*US+i*US+i*12,i*US,'PPS',1000)
+        self.assertLess(abs(c.frequency_ppb-12000),1500)
+        self.assertGreaterEqual(c.frequency_interval_us,60*US)
+        self.assertLess(c.posterior_phase_sigma_us,c.measurement_sigma_us)
+        self.assertGreaterEqual(c.uncertainty_us,1000)
+        old_rate = c.frequency_ppb
+        for i in range(1201,8401):
+            c.update(EPOCH*US+i*US+1200*12+(i-1200)*24,i*US,'PPS',1000)
+        self.assertGreater(c.frequency_ppb,old_rate)
+        self.assertLess(abs(c.frequency_ppb-24000),2500)
+        self.assertGreater(c.frequency_filter.updates,0)
+
+    def test_rejected_latency_does_not_inflate_jitter(self):
+        g = GNSS()
+        for i in range(1,30):
+            g._learn_latency(40000+i%2*1000,i*US)
+        before = g.gga_latency_jitter_ns
+        estimate = g.gga_latency_ns
+        initial = g.latency_diagnostics(29*US)
+        g._learn_latency(300000,30*US)
+        self.assertEqual(g.gga_latency_rejected,1)
+        self.assertEqual(g.gga_latency_jitter_ns,before)
+        self.assertEqual(g.gga_latency_ns,estimate)
+        self.assertGreater(g.latency_diagnostics(300*US)['predicted_sigma_us'],
+                           initial['predicted_sigma_us'])
+
+    def test_precision_in_snapshot_and_packet(self):
+        c = Clock(Mono(),precision=-17)
+        c.update(EPOCH*US,US,'PPS',1000)
+        packet = ntp_prefix_snapshot(bytes([0x23])+bytes(47),EPOCH*US,c.state,US)
+        self.assertEqual(struct.unpack('!BBbbII4s',packet[:16])[3],-17)
+        self.assertEqual(c.state[7],-17)
+
+    def test_benchmark_restores_frequency_and_handles_unsupported_speed(self):
+        class FakeMachine:
+            hz = 160000000
+            def freq(self, hz=None):
+                if hz == 240000000: raise ValueError('unsupported')
+                if hz is not None: self.hz = hz
+                return self.hz
+        class FakeTimer:
+            tick = 0
+            def ticks_us(self):
+                self.tick += 4
+                return self.tick
+            def ticks_diff(self,a,b): return a-b
+        m = FakeMachine()
+        result = benchmark(m,FakeTimer(),samples=16)
+        self.assertEqual(m.freq(),160000000)
+        self.assertEqual(result['restored_hz'],160000000)
+        self.assertEqual(result['frequencies']['80']['ticks_us']['min_positive_delta_ns'],4000)
+        self.assertIsNone(result['frequencies']['160']['ticks_ns'])
+        self.assertIn('error',result['frequencies']['240'])
+        self.assertEqual(result['ntp_precision'],-17)
+        self.assertEqual(ntp_exponent(1000000000),0)
+        self.assertEqual(ntp_exponent(500000000),-1)
+        self.assertEqual(ntp_exponent(500000001),0)
 
 
 class TrackTests(unittest.TestCase):

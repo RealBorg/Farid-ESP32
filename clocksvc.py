@@ -11,7 +11,12 @@ def dispersion_ns(state, tick):
     if not fresh_snapshot(state,tick): return 16*NS
     # RFC 5905 nominal 15 ppm growth since the reference observation.
     age_us = max(0,tick-state[3])
-    return state[6]*1000 + (age_us*15+999)//1000
+    rate_ppb = max(15000, 3*state[8]) if len(state)>8 else 15000
+    return state[6]*1000 + (age_us*rate_ppb+999999)//1000000
+
+
+def snapshot_precision(state):
+    return state[7] if len(state)>7 else PRECISION
 
 
 def ntp_quality(gps):
@@ -19,7 +24,7 @@ def ntp_quality(gps):
     tick=gps.pps.poll()
     ok=fresh_snapshot(state,tick)
     label='WAIT' if state[0] is None else 'HOLDOVER' if tick-state[3]>2*US else state[4]
-    return (0 if ok else 3, 1 if ok else 16, PRECISION, dispersion_ns(state,tick),
+    return (0 if ok else 3, 1 if ok else 16, snapshot_precision(state), dispersion_ns(state,tick),
             b'PPS\0' if ok and label=='PPS' else b'GPS ' if ok else b'INIT',
             None if state[5] is None else state[5]*1000, label)
 
@@ -41,7 +46,7 @@ def ntp_prefix_snapshot(request, received_us, state, tick):
     version=(request[0]>>3)&7
     if version not in (3,4) or not fresh_snapshot(state,tick): return None
     refid=b'PPS\0' if state[4]=='PPS' else b'GPS '
-    prefix=struct.pack('!BBbbII4s',(version<<3)|4,1,4,PRECISION,0,dispersion_fixed(dispersion_ns(state,tick)),refid)
+    prefix=struct.pack('!BBbbII4s',(version<<3)|4,1,4,snapshot_precision(state),0,dispersion_fixed(dispersion_ns(state,tick)),refid)
     return prefix+ntp_stamp_us(state[5])+request[40:48]+ntp_stamp_us(received_us)
 
 def ntp_prefix(request, received_us, gps):
